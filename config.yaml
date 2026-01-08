@@ -1,0 +1,28 @@
+database:
+  host: localhost
+  port: 3306
+  name: tfengine
+  user: tfengine
+  password: tfengine
+
+asynq:
+  redis_addr: localhost:6379
+  concurrency: 5
+  shutdown_timeout: 10m
+  queues:
+    critical: 6
+    default: 3
+    low: 1
+
+terraform:
+  binary_path: /usr/bin/terraform
+  plugin_dir: /usr/lib/custom-terraform-plugins
+  workspace_root: /data/tasks
+
+templates:
+  storage_path: ./templates
+
+logging:
+  level: info        # 日志级别：debug, info, warn, error
+  add_source: true   # 是否添加源码位置信息
+  format: text       # 日志格式：json 或 text
