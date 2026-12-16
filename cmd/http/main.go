@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -91,7 +92,7 @@ type TaskFileResponse struct {
 	TaskID   string `json:"task_id"`
 	FileName string `json:"file_name"`
 	FileType string `json:"file_type"`
-	Size     int    `json:"size"`
+	Size     int64  `json:"size"`
 }
 
 // ErrorResponse represents an error response
@@ -126,12 +127,20 @@ func main() {
 		utils.Error("Failed to initialize database", "error", err)
 		os.Exit(1)
 	}
-	defer repo.Close()
+	defer func() {
+		if err := repo.Close(); err != nil {
+			utils.Error("Failed to close database", "error", err)
+		}
+	}()
 	utils.Info("Database initialized")
 
 	// Initialize Asynq client
 	asynqClient = asynq.NewClient(asynq.RedisClientOpt{Addr: cfg.Asynq.RedisAddr})
-	defer asynqClient.Close()
+	defer func() {
+		if err := asynqClient.Close(); err != nil {
+			utils.Error("Failed to close Asynq client", "error", err)
+		}
+	}()
 	utils.Info("Asynq client initialized")
 
 	// Setup HTTP router
@@ -145,7 +154,7 @@ func main() {
 	addr := fmt.Sprintf(":%d", *port)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           authMiddleware(cfg.Server.APIToken, router),
+		Handler:           recoveryMiddleware(authMiddleware(cfg.Server.APIToken, router)),
 		ReadTimeout:       15 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -203,12 +212,53 @@ func newRouter() *mux.Router {
 	api.HandleFunc("/tasks/{task_id}/files/{file_name:.*}/download", downloadTaskFileHandler).Methods("GET")
 	api.HandleFunc("/tasks/{task_id}/files/{file_name:.*}", getTaskFileHandler).Methods("GET")
 	router.HandleFunc("/health", healthCheckHandler).Methods("GET")
+	router.HandleFunc("/ready", readinessHandler).Methods("GET")
 	return router
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.wroteHeader {
+		return
+	}
+	r.status = code
+	r.wroteHeader = true
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+// recoveryMiddleware turns handler panics into a 500 instead of dropping the
+// connection, and emits one access log line per request.
+func recoveryMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			if recov := recover(); recov != nil {
+				utils.Error("Panic in HTTP handler", "panic", recov, "method", req.Method, "path", req.URL.Path)
+				if !rec.wroteHeader {
+					respondError(rec, http.StatusInternalServerError, "Internal server error", nil)
+				}
+			}
+		}()
+		next.ServeHTTP(rec, req)
+		utils.Info("HTTP request", "method", req.Method, "path", req.URL.Path, "status", rec.status)
+	})
 }
 
 func authMiddleware(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if token == "" || r.URL.Path == "/health" {
+		if token == "" || r.URL.Path == "/health" || r.URL.Path == "/ready" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -225,6 +275,48 @@ func authMiddleware(token string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// readinessHandler reports dependency connectivity for readiness probes.
+// Unlike /health (liveness, always 200 while the process runs), /ready
+// returns 503 when MySQL or Redis is unreachable so orchestrators stop
+// routing traffic without restarting the process.
+func readinessHandler(w http.ResponseWriter, _ *http.Request) {
+	checks := map[string]string{
+		"status":   "ready",
+		"database": "ok",
+		"redis":    "ok",
+	}
+	ready := true
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if repo == nil {
+		checks["database"] = "unconfigured"
+		ready = false
+	} else if err := repo.Ping(ctx); err != nil {
+		utils.Error("Readiness database check failed", "error", err)
+		checks["database"] = "error"
+		ready = false
+	}
+
+	if asynqClient == nil {
+		checks["redis"] = "unconfigured"
+		ready = false
+	} else if err := asynqClient.Ping(); err != nil {
+		utils.Error("Readiness redis check failed", "error", err)
+		checks["redis"] = "error"
+		ready = false
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if !ready {
+		checks["status"] = "not_ready"
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	if err := json.NewEncoder(w).Encode(checks); err != nil {
+		utils.Error("Failed to encode readiness response", "error", err)
+	}
 }
 
 // healthCheckHandler handles health check requests
@@ -267,6 +359,16 @@ func createTaskHandler(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "cloud_account_id is required", nil)
 		return
 	}
+	// Lengths mirror the database columns; exceeding them would
+	// surface later as a 500 from MySQL instead of a clear 400 here.
+	if len(req.CloudAccountID) > 50 {
+		respondError(w, http.StatusBadRequest, "cloud_account_id must be at most 50 characters", nil)
+		return
+	}
+	if len(req.TemplateDir) > 255 {
+		respondError(w, http.StatusBadRequest, "template_dir must be at most 255 characters", nil)
+		return
+	}
 
 	// Convert string to TaskType
 	taskType := db.TaskType(req.TaskType)
@@ -287,6 +389,16 @@ func createTaskHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	// Fail fast when the cloud account does not exist instead of letting the
+	// worker fail the task later during credential injection.
+	if _, err := repo.GetCloudAccount(ctx, req.CloudAccountID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			respondError(w, http.StatusBadRequest, "cloud_account_id not found", nil)
+		} else {
+			respondError(w, http.StatusInternalServerError, "Failed to load cloud account", err)
+		}
+		return
+	}
 	if req.ParentTaskID != "" {
 		parent, err := repo.GetTask(ctx, req.ParentTaskID)
 		if err != nil {
@@ -312,6 +424,25 @@ func createTaskHandler(w http.ResponseWriter, r *http.Request) {
 				respondError(w, http.StatusBadRequest, "destroy parent must be an APPLY or DESTROY task", nil)
 				return
 			}
+			// A failed parent is allowed (destroying partially created
+			// resources), but a pending/running parent would race its own
+			// execution.
+			if parent.Status != db.StatusSuccess && parent.Status != db.StatusFailed {
+				respondError(w, http.StatusBadRequest, "destroy parent task has not finished", nil)
+				return
+			}
+		case db.TaskTypePlan:
+			if parent.TaskType == db.TaskTypeDiscovery {
+				respondError(w, http.StatusBadRequest, "plan parent must not be a DISCOVERY task", nil)
+				return
+			}
+			if parent.Status != db.StatusSuccess && parent.Status != db.StatusFailed {
+				respondError(w, http.StatusBadRequest, "plan parent task has not finished", nil)
+				return
+			}
+		case db.TaskTypeDiscovery:
+			respondError(w, http.StatusBadRequest, "discovery tasks do not accept parent_task_id", nil)
+			return
 		}
 	}
 	if taskType == db.TaskTypeDestroy && req.ParentTaskID == "" {
@@ -410,7 +541,7 @@ func executeTaskHandler(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			respondError(w, http.StatusNotFound, "Task not found", nil)
 		} else if errors.Is(err, db.ErrTaskStateConflict) {
-			respondError(w, http.StatusConflict, "Task is already queued or running", nil)
+			respondError(w, http.StatusConflict, "Task cannot be queued now; it may already be queued or running", nil)
 		} else {
 			respondError(w, http.StatusInternalServerError, "Failed to queue task", err)
 		}
@@ -477,31 +608,77 @@ func getTaskHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// listTasksHandler lists tasks with optional filtering
+// validTaskStatus reports whether s is a known task status.
+func validTaskStatus(s string) bool {
+	switch db.TaskStatus(s) {
+	case db.StatusPending, db.StatusQueued, db.StatusRunning,
+		db.StatusSuccess, db.StatusFailed, db.StatusCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+// validFileType reports whether s is a known artifact file type.
+func validFileType(s string) bool {
+	switch db.FileType(s) {
+	case db.FileTypePlanBinary, db.FileTypeText, db.FileTypeJSON,
+		db.FileTypeState, db.FileTypeTerraform:
+		return true
+	default:
+		return false
+	}
+}
+
+// parsePagination parses limit/offset query params. Defaults: limit=100,
+// offset=0; limit is clamped to [1, 500] (0 means "use the default").
+func parsePagination(r *http.Request) (limit, offset int, err error) {
+	limit = 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, convErr := strconv.Atoi(v)
+		if convErr != nil || n < 0 {
+			return 0, 0, fmt.Errorf("invalid limit %q", v)
+		}
+		if n > 0 {
+			limit = n
+		}
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	if v := r.URL.Query().Get("offset"); v != "" {
+		n, convErr := strconv.Atoi(v)
+		if convErr != nil || n < 0 {
+			return 0, 0, fmt.Errorf("invalid offset %q", v)
+		}
+		offset = n
+	}
+	return limit, offset, nil
+}
+
+// listTasksHandler lists tasks with optional filtering.
+// Query params: status, parent_task_id, limit (default 100, max 500), offset.
+// List items intentionally exclude the `logs` field; fetch a single task for it.
 func listTasksHandler(w http.ResponseWriter, r *http.Request) {
-	// Parse query parameters
 	status := r.URL.Query().Get("status")
 	parentTaskID := r.URL.Query().Get("parent_task_id")
+	if status != "" && !validTaskStatus(status) {
+		respondError(w, http.StatusBadRequest, "invalid status", nil)
+		return
+	}
+	limit, offset, err := parsePagination(r)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
 
 	ctx := r.Context()
 	var tasks []*db.TfTask
-	var err error
-
 	if parentTaskID != "" {
-		tasks, err = repo.GetTasksByParentID(ctx, parentTaskID)
-		if err == nil && status != "" {
-			filtered := tasks[:0]
-			for _, t := range tasks {
-				if string(t.Status) == status {
-					filtered = append(filtered, t)
-				}
-			}
-			tasks = filtered
-		}
+		tasks, err = repo.GetTasksByParentID(ctx, parentTaskID, db.TaskStatus(status), limit, offset)
 	} else {
-		tasks, err = repo.GetTasksByStatus(ctx, db.TaskStatus(status), 100)
+		tasks, err = repo.GetTasksByStatus(ctx, db.TaskStatus(status), limit, offset)
 	}
-
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "Failed to list tasks", err)
 		return
@@ -519,24 +696,21 @@ func listTasksHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// listTaskFilesHandler lists all files for a task
+// listTaskFilesHandler lists all files for a task. Metadata (including size)
+// is fetched with OCTET_LENGTH so BLOB contents are never loaded into memory
+// just to be measured and discarded.
 func listTaskFilesHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	taskID := vars["task_id"]
 
-	// Parse query parameters
 	fileType := r.URL.Query().Get("file_type")
-
-	ctx := r.Context()
-	var files []*db.TfTaskFile
-	var err error
-
-	if fileType != "" {
-		files, err = repo.GetTaskFilesByType(ctx, taskID, db.FileType(fileType))
-	} else {
-		files, err = repo.GetTaskFiles(ctx, taskID)
+	if fileType != "" && !validFileType(fileType) {
+		respondError(w, http.StatusBadRequest, "invalid file_type", nil)
+		return
 	}
 
+	ctx := r.Context()
+	files, err := repo.GetTaskFilesMeta(ctx, taskID, db.FileType(fileType))
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "Failed to list task files", err)
 		return
@@ -550,7 +724,7 @@ func listTaskFilesHandler(w http.ResponseWriter, r *http.Request) {
 			TaskID:   f.TaskID,
 			FileName: f.FileName,
 			FileType: string(f.FileType),
-			Size:     len(f.Content),
+			Size:     f.Size,
 		}
 	}
 
@@ -567,7 +741,7 @@ func getTaskFileHandler(w http.ResponseWriter, r *http.Request) {
 	fileName := vars["file_name"]
 
 	ctx := r.Context()
-	file, err := repo.GetTaskFile(ctx, taskID, fileName)
+	file, err := repo.GetTaskFileMeta(ctx, taskID, fileName)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			respondError(w, http.StatusNotFound, "File not found", nil)
@@ -582,7 +756,7 @@ func getTaskFileHandler(w http.ResponseWriter, r *http.Request) {
 		TaskID:   file.TaskID,
 		FileName: file.FileName,
 		FileType: string(file.FileType),
-		Size:     len(file.Content),
+		Size:     file.Size,
 	}
 
 	w.Header().Set("Content-Type", "application/json")

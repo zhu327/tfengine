@@ -67,6 +67,26 @@ func TestJSONScan(t *testing.T) {
 	}
 }
 
+func TestJSONScanClearsPreviousEntries(t *testing.T) {
+	j := JSON{"stale": float64(1), "keep": float64(2)}
+	if err := j.Scan([]byte(`{"keep":3}`)); err != nil {
+		t.Fatalf("Scan() failed: %v", err)
+	}
+	if _, ok := j["stale"]; ok {
+		t.Errorf("stale key leaked from previous value: %v", j)
+	}
+	if j["keep"] != float64(3) {
+		t.Errorf("expected keep=3, got %v", j["keep"])
+	}
+
+	if err := j.Scan([]byte{}); err != nil {
+		t.Fatalf("Scan(empty) failed: %v", err)
+	}
+	if j != nil {
+		t.Errorf("expected nil map after scanning empty value, got %v", j)
+	}
+}
+
 func TestTfTaskTableName(t *testing.T) {
 	task := TfTask{}
 	if task.TableName() != "tf_tasks" {

@@ -127,6 +127,58 @@ func TestIsQueueAvailableUsesConfiguredQueues(t *testing.T) {
 	}
 }
 
+func TestReadinessRouteIsPublic(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := authMiddleware("secret-token", next)
+	req := httptest.NewRequest(http.MethodGet, "/ready", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200 for unauthenticated /ready", rec.Code)
+	}
+}
+
+func TestParsePagination(t *testing.T) {
+	tests := []struct {
+		name       string
+		target     string
+		wantLimit  int
+		wantOffset int
+		wantErr    bool
+	}{
+		{"defaults", "/api/v1/tasks", 100, 0, false},
+		{"explicit", "/api/v1/tasks?limit=10&offset=5", 10, 5, false},
+		{"zero limit uses default", "/api/v1/tasks?limit=0", 100, 0, false},
+		{"limit clamped", "/api/v1/tasks?limit=9999", 500, 0, false},
+		{"negative limit", "/api/v1/tasks?limit=-1", 0, 0, true},
+		{"non-numeric limit", "/api/v1/tasks?limit=abc", 0, 0, true},
+		{"negative offset", "/api/v1/tasks?offset=-2", 0, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tt.target, nil)
+			limit, offset, err := parsePagination(req)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parsePagination() err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && (limit != tt.wantLimit || offset != tt.wantOffset) {
+				t.Errorf("got (%d, %d), want (%d, %d)", limit, offset, tt.wantLimit, tt.wantOffset)
+			}
+		})
+	}
+}
+
+func TestValidStatusAndFileType(t *testing.T) {
+	if !validTaskStatus("running") || validTaskStatus("bogus") || validTaskStatus("") {
+		t.Error("validTaskStatus mismatch")
+	}
+	if !validFileType("STATE") || validFileType("bogus") || validFileType("") {
+		t.Error("validFileType mismatch")
+	}
+}
+
 func TestDecodeErrorStatus(t *testing.T) {
 	if got := decodeErrorStatus(&http.MaxBytesError{Limit: 10}); got != http.StatusRequestEntityTooLarge {
 		t.Errorf("status = %d, want 413", got)

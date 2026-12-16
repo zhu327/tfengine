@@ -99,12 +99,20 @@ func TestBuildTerraformEnvRejectsUnknownProvider(t *testing.T) {
 }
 
 func TestBuildTerraformEnvFallsBackForLegacyAccount(t *testing.T) {
-	env, err := buildTerraformEnv(&Credentials{AccessKey: "ak", SecretKey: "sk"}, nil, t.TempDir(), "aws")
+	env, err := buildTerraformEnv(
+		&Credentials{AccessKey: "ak", SecretKey: "sk", Region: "eu-west-1"},
+		nil,
+		t.TempDir(),
+		"aws",
+	)
 	if err != nil {
 		t.Fatalf("buildTerraformEnv() error = %v", err)
 	}
 	if env["AWS_ACCESS_KEY_ID"] != "ak" || env["AWS_SECRET_ACCESS_KEY"] != "sk" {
 		t.Errorf("fallback provider credentials not injected: %#v", env)
+	}
+	if env["AWS_DEFAULT_REGION"] != "eu-west-1" || env["AWS_REGION"] != "eu-west-1" {
+		t.Errorf("both AWS region variables should be set: %#v", env)
 	}
 }
 

@@ -37,6 +37,9 @@ type ProviderEnvConfig struct {
 	AccessKeyEnv string
 	SecretKeyEnv string
 	RegionEnv    string
+	// RegionEnvAlt is an optional secondary region variable (AWS tooling
+	// checks both AWS_DEFAULT_REGION and AWS_REGION depending on the SDK).
+	RegionEnvAlt string
 }
 
 // ProviderEnvMap maps cloud provider types to their environment variable names
@@ -50,6 +53,7 @@ var ProviderEnvMap = map[string]ProviderEnvConfig{
 		AccessKeyEnv: "AWS_ACCESS_KEY_ID",
 		SecretKeyEnv: "AWS_SECRET_ACCESS_KEY",
 		RegionEnv:    "AWS_DEFAULT_REGION",
+		RegionEnvAlt: "AWS_REGION",
 	},
 	"tencent": {
 		AccessKeyEnv: "TENCENTCLOUD_SECRET_ID",
@@ -115,7 +119,11 @@ func (i *CredentialInjector) InjectCredentials(
 // buildTerraformEnv constructs the minimal environment for Terraform and adds the selected provider's credentials.
 // HOME is always replaced by an empty task-specific directory to prevent providers from loading
 // shared credentials such as ~/.aws/credentials belonging to another account.
-func buildTerraformEnv(creds *Credentials, environ []string, homeDir, fallbackProviderType string) (map[string]string, error) {
+func buildTerraformEnv(
+	creds *Credentials,
+	environ []string,
+	homeDir, fallbackProviderType string,
+) (map[string]string, error) {
 	if creds == nil {
 		return nil, fmt.Errorf("credentials are required")
 	}
@@ -153,6 +161,9 @@ func buildTerraformEnv(creds *Credentials, environ []string, homeDir, fallbackPr
 	envVars[envConfig.SecretKeyEnv] = creds.SecretKey
 	if creds.Region != "" {
 		envVars[envConfig.RegionEnv] = creds.Region
+		if envConfig.RegionEnvAlt != "" {
+			envVars[envConfig.RegionEnvAlt] = creds.Region
+		}
 	}
 	return envVars, nil
 }

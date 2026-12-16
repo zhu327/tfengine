@@ -1,4 +1,4 @@
-.PHONY: build build-http test clean run docker-build docker-push deploy local-up local-down local-logs help
+.PHONY: build build-http test clean run docker-build docker-push help
 
 # Variables
 BINARY_NAME=tfengine
@@ -73,35 +73,6 @@ docker-push: docker-build
 	docker push $(DOCKER_IMAGE):$(VERSION)
 	@echo "Docker push complete"
 
-# Deploy to Kubernetes
-deploy:
-	@echo "Deploying to Kubernetes..."
-	kubectl apply -f k8s/deployment.yaml
-	@echo "Deployment complete"
-
-# Update Kubernetes deployment with new image
-update-deployment:
-	@echo "Updating deployment with image: $(DOCKER_IMAGE):$(VERSION)"
-	kubectl set image deployment/tfengine-worker -n tfengine worker=$(DOCKER_IMAGE):$(VERSION)
-	kubectl rollout status deployment/tfengine-worker -n tfengine
-	@echo "Deployment update complete"
-
-# Start local environment with docker-compose
-local-up:
-	@echo "Starting local environment..."
-	docker-compose up -d
-	@echo "Local environment started"
-
-# Stop local environment
-local-down:
-	@echo "Stopping local environment..."
-	docker-compose down
-	@echo "Local environment stopped"
-
-# View logs from local environment
-local-logs:
-	docker-compose logs -f worker
-
 # Initialize database (for development)
 db-init:
 	@echo "Database will be auto-initialized on first run"
@@ -120,9 +91,4 @@ help:
 	@echo "  make tidy               - Tidy dependencies"
 	@echo "  make docker-build       - Build Docker image"
 	@echo "  make docker-push        - Push Docker image"
-	@echo "  make deploy             - Deploy to Kubernetes"
-	@echo "  make update-deployment  - Update K8s deployment"
-	@echo "  make local-up           - Start local environment"
-	@echo "  make local-down         - Stop local environment"
-	@echo "  make local-logs         - View local logs"
 

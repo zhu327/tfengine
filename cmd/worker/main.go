@@ -21,10 +21,15 @@ func main() {
 	configPath := flag.String("config", "config.yaml", "Path to configuration file")
 	flag.Parse()
 
-	// Set Terraform automation environment variables
-	// These need to be set at process level before terraform-exec initializes
-	os.Setenv("TF_IN_AUTOMATION", "true")
-	os.Setenv("TF_INPUT", "0") // Equivalent to -input=false
+	// Set Terraform automation environment variables at the process level.
+	// Note: terraform-exec also forces TF_IN_AUTOMATION=1 and -input=false
+	// per command, and forbids setting these via SetEnv.
+	for _, kv := range [][2]string{{"TF_IN_AUTOMATION", "true"}, {"TF_INPUT", "0"}} {
+		if err := os.Setenv(kv[0], kv[1]); err != nil {
+			utils.Error("Failed to set environment variable", "error", err, "key", kv[0])
+			os.Exit(1)
+		}
+	}
 
 	utils.Info("Starting TFEngine worker...")
 
@@ -45,7 +50,11 @@ func main() {
 		utils.Error("Failed to initialize database", "error", err)
 		os.Exit(1)
 	}
-	defer repo.Close()
+	defer func() {
+		if err := repo.Close(); err != nil {
+			utils.Error("Failed to close database", "error", err)
+		}
+	}()
 	utils.Info("Database initialized")
 
 	// Initialize credential provider

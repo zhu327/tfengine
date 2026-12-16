@@ -72,6 +72,13 @@ func (j *JSON) Scan(value interface{}) error {
 		return fmt.Errorf("failed to unmarshal JSON value: %T", value)
 	}
 
+	if len(bytes) == 0 {
+		*j = nil
+		return nil
+	}
+	// Clear any previously decoded entries so reusing the struct (e.g. GORM
+	// scanning into a recycled value) cannot leak keys from an earlier row.
+	*j = nil
 	return json.Unmarshal(bytes, j)
 }
 
@@ -86,13 +93,15 @@ type TfTask struct {
 	Status         TaskStatus `gorm:"index;type:varchar(20)"`
 	Attempt        int        `gorm:"not null;default:0"`
 	ClaimToken     string     `gorm:"type:varchar(36)"`
-	WorkerPod      string     `gorm:"type:varchar(50)"`
-	Commands       JSON       `gorm:"type:json"`
-	Logs           string     `gorm:"type:longtext"`
-	ErrorMsg       string     `gorm:"type:text"`
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	FinishedAt     *time.Time
+	// HOSTNAME / Kubernetes pod names can exceed 50 characters; a shorter
+	// column makes ClaimTask fail with "Data too long" on every task.
+	WorkerPod  string `gorm:"type:varchar(255)"`
+	Commands   JSON   `gorm:"type:json"`
+	Logs       string `gorm:"type:longtext"`
+	ErrorMsg   string `gorm:"type:text"`
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	FinishedAt *time.Time
 }
 
 // TableName specifies the table name for TfTask
@@ -105,7 +114,7 @@ type TfTaskFile struct {
 	ID       uint     `gorm:"primaryKey"`
 	TaskID   string   `gorm:"uniqueIndex:idx_task_file;type:varchar(36)"`
 	FileName string   `gorm:"uniqueIndex:idx_task_file;type:varchar(255)"`
-	Content  []byte   `gorm:"type:mediumblob"`
+	Content  []byte   `gorm:"type:longblob"`
 	FileType FileType `gorm:"type:varchar(20)"`
 }
 

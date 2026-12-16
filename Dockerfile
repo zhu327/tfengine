@@ -15,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o tfengine ./cmd/worker && \
     CGO_ENABLED=0 GOOS=linux go build -o tfengine-http ./cmd/http
 
 # Runtime stage
-FROM hashicorp/terraform:1.6
+FROM hashicorp/terraform:1.9
 
 # Install dependencies and normalize Terraform binary path expected by config.yaml
 RUN apk add --no-cache ca-certificates && \

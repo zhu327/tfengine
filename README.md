@@ -75,7 +75,7 @@ TFEngine is a Terraform automation service that executes infrastructure operatio
 - Go 1.24+
 - Redis
 - MySQL
-- Terraform 1.6+
+- Terraform 1.9+ (the Docker image pins `hashicorp/terraform:1.9`)
 
 ### Installation
 
@@ -134,7 +134,7 @@ asynq:
 
 terraform:
   binary_path: /usr/bin/terraform
-  plugin_dir: /usr/lib/custom-terraform-plugins
+  plugin_dir: ""  # leave empty for the public registry; set only for an offline plugin mirror
   workspace_root: /data/tasks
   allow_direct_apply: false
 
@@ -154,6 +154,8 @@ server:
 
 TFEngine provides a RESTful API for task management. When `server.api_token` or `TFENGINE_API_TOKEN` is configured, every endpoint except `/health` requires `Authorization: Bearer <token>` or `X-API-Key: <token>`.
 
+List tasks supports `status`, `parent_task_id`, `limit` (default 100, max 500) and `offset` query parameters; list items exclude the `logs` field (fetch a single task for its logs). `GET /health` is a liveness probe (always 200 while running), while `GET /ready` is a readiness probe that returns 503 when MySQL or Redis is unreachable. Re-executing a task that is already freshly `queued` returns `409` (a `queued` task becomes re-executable after 1 minute, to recover from an API crash between marking and enqueueing).
+
 ### Create Task
 
 ```bash
@@ -166,7 +168,7 @@ curl -X POST http://localhost:8080/api/v1/tasks \
     "cloud_account_id": "account-123",
     "variables": {
       "instance_type": "t3.micro",
-      "region": "us-east-1"
+      "aws_region": "us-east-1"
     }
   }'
 ```
@@ -218,8 +220,6 @@ make fmt
 # Lint code
 make lint
 
-# Start local environment (requires docker-compose)
-make local-up
 ```
 
 ## Roadmap

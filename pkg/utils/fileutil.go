@@ -223,7 +223,11 @@ func CopyFile(src, dst string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	defer srcFile.Close()
+	defer func() {
+		if closeErr := srcFile.Close(); retErr == nil && closeErr != nil {
+			retErr = closeErr
+		}
+	}()
 
 	srcInfo, err := srcFile.Stat()
 	if err != nil {
@@ -239,7 +243,11 @@ func CopyFile(src, dst string) (retErr error) {
 		return err
 	}
 
-	dstFile, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, srcInfo.Mode().Perm())
+	// Copied templates live in a writable workspace (terraform writes tfvars,
+	// lock files, etc. next to them), so owner write is always added even for
+	// read-only sources such as ConfigMap mounts.
+	perm := srcInfo.Mode().Perm() | 0o600
+	dstFile, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
 		return err
 	}
@@ -256,7 +264,7 @@ func CopyFile(src, dst string) (retErr error) {
 		return err
 	}
 
-	return os.Chmod(dst, srcInfo.Mode().Perm())
+	return os.Chmod(dst, perm)
 }
 
 // ReadFilesInDir reads all regular files recursively and returns a map of relative path to content.

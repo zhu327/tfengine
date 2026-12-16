@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/zhu327/tfengine/pkg/utils"
 )
@@ -23,9 +27,75 @@ func NewWorkspaceManager(workspaceRoot, templatesRoot string) *WorkspaceManager 
 	}
 }
 
-// PrepareWorkspace creates a clean workspace directory for a task attempt and copies templates.
+// WorkspaceID returns the on-disk directory name for one task claim. It
+// embeds the attempt and the unique claim token so a redelivered message
+// (new claim) or a concurrent duplicate delivery never shares — and thus
+// never deletes — the directory another worker is actively using.
+func WorkspaceID(taskID string, attempt int, claimToken string) string {
+	return fmt.Sprintf("%s-%d-%s", taskID, attempt, claimToken)
+}
+
+// FindWorkspacePaths returns existing workspace directories belonging to a
+// task, newest first. It is used to recover local state/artifacts left by a
+// previous claim of the same task on this host.
+func (w *WorkspaceManager) FindWorkspacePaths(taskID string) []string {
+	entries, err := os.ReadDir(w.workspaceRoot)
+	if err != nil {
+		return nil
+	}
+	prefix := taskID + "-"
+	var paths []string
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		paths = append(paths, filepath.Join(w.workspaceRoot, entry.Name()))
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		ti, errI := dirModTime(paths[i])
+		tj, errJ := dirModTime(paths[j])
+		if errI != nil || errJ != nil {
+			return paths[i] < paths[j]
+		}
+		return ti.After(tj)
+	})
+	return paths
+}
+
+func dirModTime(path string) (time.Time, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
+}
+
+// CleanupPriorAttemptWorkspaces removes workspace directories of earlier
+// attempts of the same task on this host (their artifacts are already in the
+// database by the time a later attempt succeeds). Same-attempt directories
+// of other claims are left untouched.
+func (w *WorkspaceManager) CleanupPriorAttemptWorkspaces(taskID string, currentAttempt int) {
+	for _, path := range w.FindWorkspacePaths(taskID) {
+		rest := strings.TrimPrefix(filepath.Base(path), taskID+"-")
+		attemptStr, _, found := strings.Cut(rest, "-")
+		if !found {
+			continue
+		}
+		attempt, err := strconv.Atoi(attemptStr)
+		if err != nil {
+			continue
+		}
+		if attempt < currentAttempt {
+			if err := utils.RemoveDir(path); err != nil {
+				utils.Error("Failed to cleanup prior attempt workspace", "error", err, "path", path)
+			}
+		}
+	}
+}
+
+// PrepareWorkspace creates a clean workspace directory for a task claim and copies templates.
 func (w *WorkspaceManager) PrepareWorkspace(taskID string, templateDir string) (string, error) {
-	// Create a clean workspace directory for this attempt.
+	// Create a clean workspace directory for this claim.
 	workDir, err := utils.SafeJoin(w.workspaceRoot, taskID)
 	if err != nil {
 		return "", fmt.Errorf("invalid task workspace path: %w", err)

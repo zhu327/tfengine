@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/zhu327/tfengine/internal/db"
 	"github.com/zhu327/tfengine/internal/provider"
 	"github.com/zhu327/tfengine/pkg/utils"
+	"gorm.io/gorm"
 )
 
 var (
@@ -53,6 +55,9 @@ func NewLauncher(
 	workerPodName := os.Getenv("HOSTNAME")
 	if workerPodName == "" {
 		workerPodName = "unknown"
+	}
+	if len(workerPodName) > 255 {
+		workerPodName = workerPodName[:255]
 	}
 
 	return &Launcher{
@@ -123,14 +128,19 @@ func (l *Launcher) ExecuteTask(ctx context.Context, task *db.TfTask, attempt int
 	case db.TaskTypeDiscovery:
 		execErr = l.executeDiscovery(ctx, task, attempt, claimToken)
 	default:
-		execErr = fmt.Errorf("unsupported task type: %s", task.TaskType)
+		execErr = fmt.Errorf("%w: unsupported task type: %s", ErrNonRetryable, task.TaskType)
 	}
 
 	// Update final status.
 	if execErr != nil {
 		if updateErr := l.updateStatus(ctx, task.ID, attempt, claimToken, db.StatusFailed, execErr.Error()); updateErr != nil {
 			utils.Error("Failed to update task status", "error", updateErr, "task_id", task.ID, "attempt", attempt)
-			return true, fmt.Errorf("%w: %v (failed to persist failure status: %v)", ErrStatusUpdateFailed, execErr, updateErr)
+			return true, fmt.Errorf(
+				"%w: %v (failed to persist failure status: %v)",
+				ErrStatusUpdateFailed,
+				execErr,
+				updateErr,
+			)
 		}
 		// Don't cleanup workspace on failure - keep it for debugging
 		return true, execErr
@@ -140,27 +150,44 @@ func (l *Launcher) ExecuteTask(ctx context.Context, task *db.TfTask, attempt int
 		return true, fmt.Errorf("%w: failed to update task status: %v", ErrStatusUpdateFailed, err)
 	}
 
-	// Cleanup workspace after successful completion.
+	// Cleanup this claim's workspace after successful completion.
 	// Files have been saved to database by this point.
-	if cleanupErr := l.workspaceManager.CleanupWorkspace(task.ID); cleanupErr != nil {
+	workspaceID := WorkspaceID(task.ID, attempt, claimToken)
+	if cleanupErr := l.workspaceManager.CleanupWorkspace(workspaceID); cleanupErr != nil {
 		utils.Error("Failed to cleanup workspace", "error", cleanupErr, "task_id", task.ID)
 		// Don't return error - task was successful, cleanup is just housekeeping
 	} else {
 		utils.Info("Workspace cleaned up", "task_id", task.ID)
 	}
+	// Earlier attempts' local workspaces on this host are obsolete now that
+	// this attempt's artifacts are persisted.
+	l.workspaceManager.CleanupPriorAttemptWorkspaces(task.ID, attempt)
 
 	return true, nil
 }
 
-func (l *Launcher) failRecoveredMutatingTask(ctx context.Context, task *db.TfTask, attempt int, claimToken string) error {
+func (l *Launcher) failRecoveredMutatingTask(
+	ctx context.Context,
+	task *db.TfTask,
+	attempt int,
+	claimToken string,
+) error {
 	const message = "previous worker lost its lease after claiming this task; execution outcome is unknown; " +
 		"inspect the infrastructure and create a new task from the latest confirmed state"
 
-	// If the worker restarted on the same host, preserve any unsaved local state before failing.
-	if workDir := l.workspaceManager.GetWorkspacePath(task.ID); workDir != "" {
-		if info, err := os.Stat(workDir); err == nil && info.IsDir() {
-			l.collectBestEffort(ctx, task.ID, attempt, claimToken, workDir)
+	// If a previous claim of this attempt ran on this host, preserve its
+	// unsaved local artifacts before failing. Workspaces are per-claim, so
+	// scan this task's directories (newest first) for one with files.
+	for _, workDir := range l.workspaceManager.FindWorkspacePaths(task.ID) {
+		if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
+			continue
 		}
+		files, err := l.workspaceManager.CollectFiles(workDir)
+		if err != nil || len(files) == 0 {
+			continue
+		}
+		l.collectBestEffort(ctx, task.ID, attempt, claimToken, workDir)
+		break
 	}
 	if err := l.updateStatus(ctx, task.ID, attempt, claimToken, db.StatusFailed, message); err != nil {
 		return fmt.Errorf("%w: %s (failed to persist recovery status: %v)", ErrStatusUpdateFailed, message, err)
@@ -182,10 +209,11 @@ func (l *Launcher) updateStatus(
 }
 
 // prepareTaskWorkspace centralizes workspace restoration rules for all task types.
-func (l *Launcher) prepareTaskWorkspace(ctx context.Context, task *db.TfTask) (string, error) {
+// workspaceID is this claim's unique directory (see WorkspaceID).
+func (l *Launcher) prepareTaskWorkspace(ctx context.Context, task *db.TfTask, workspaceID string) (string, error) {
 	// Discovery is read-only and should always start from the current template.
 	if task.TaskType == db.TaskTypeDiscovery {
-		return l.prepareTemplateWorkspace(task)
+		return l.prepareTemplateWorkspace(task, workspaceID)
 	}
 
 	// Preserve only the latest local Terraform state. If artifact persistence failed
@@ -201,7 +229,7 @@ func (l *Launcher) prepareTaskWorkspace(ctx context.Context, task *db.TfTask) (s
 	}
 	var workDir string
 	if len(files) > 0 {
-		workDir, err = l.workspaceManager.PrepareEmptyWorkspace(task.ID)
+		workDir, err = l.workspaceManager.PrepareEmptyWorkspace(workspaceID)
 		if err != nil {
 			return "", fmt.Errorf("failed to prepare empty workspace: %w", err)
 		}
@@ -214,12 +242,20 @@ func (l *Launcher) prepareTaskWorkspace(ctx context.Context, task *db.TfTask) (s
 		switch task.TaskType {
 		case db.TaskTypePlan:
 			if task.ParentTaskID == "" {
-				workDir, err = l.prepareTemplateWorkspace(task)
+				workDir, err = l.prepareTemplateWorkspace(task, workspaceID)
 			} else {
-				if _, err = l.getValidatedParent(ctx, task); err != nil {
+				var parent *db.TfTask
+				parent, err = l.getValidatedParent(ctx, task)
+				if err != nil {
 					return "", err
 				}
-				workDir, err = l.prepareTemplateWorkspace(task)
+				if parent.TaskType == db.TaskTypeDiscovery {
+					return "", fmt.Errorf("%w: plan parent task %s is a DISCOVERY task and has no state to carry forward", ErrNonRetryable, parent.ID)
+				}
+				if parent.Status != db.StatusSuccess && parent.Status != db.StatusFailed {
+					return "", fmt.Errorf("%w: plan parent task %s has not finished (status: %s)", ErrNonRetryable, parent.ID, parent.Status)
+				}
+				workDir, err = l.prepareTemplateWorkspace(task, workspaceID)
 				if err == nil {
 					// Use the current task's template, but carry forward the parent's state.
 					err = l.restoreParentStateFiles(ctx, task.ParentTaskID, workDir)
@@ -229,10 +265,10 @@ func (l *Launcher) prepareTaskWorkspace(ctx context.Context, task *db.TfTask) (s
 		case db.TaskTypeApply:
 			if task.ParentTaskID == "" {
 				if !l.allowDirectApply {
-					return "", fmt.Errorf("apply task requires parent_task_id referencing a successful plan")
+					return "", fmt.Errorf("%w: apply task requires parent_task_id referencing a successful plan", ErrNonRetryable)
 				}
 				utils.Warn("Apply task creating workspace from template (direct apply enabled)", "task_id", task.ID)
-				workDir, err = l.prepareTemplateWorkspace(task)
+				workDir, err = l.prepareTemplateWorkspace(task, workspaceID)
 			} else {
 				var parent *db.TfTask
 				parent, err = l.getValidatedParent(ctx, task)
@@ -240,20 +276,20 @@ func (l *Launcher) prepareTaskWorkspace(ctx context.Context, task *db.TfTask) (s
 					return "", err
 				}
 				if parent.TaskType != db.TaskTypePlan {
-					return "", fmt.Errorf("apply parent task must be PLAN, got %s", parent.TaskType)
+					return "", fmt.Errorf("%w: apply parent task must be PLAN, got %s", ErrNonRetryable, parent.TaskType)
 				}
 				if parent.Status != db.StatusSuccess {
-					return "", fmt.Errorf("apply parent plan %s is not successful (status: %s)", parent.ID, parent.Status)
+					return "", fmt.Errorf("%w: apply parent plan %s is not successful (status: %s)", ErrNonRetryable, parent.ID, parent.Status)
 				}
-				workDir, err = l.restoreParentWorkspace(ctx, task)
+				workDir, err = l.restoreParentWorkspace(ctx, task, workspaceID)
 				if err == nil && !l.workspaceManager.FileExists(workDir, "tf.plan") {
-					return "", fmt.Errorf("parent plan task %s has no tf.plan artifact", parent.ID)
+					return "", fmt.Errorf("%w: parent plan task %s has no tf.plan artifact", ErrNonRetryable, parent.ID)
 				}
 			}
 
 		case db.TaskTypeDestroy:
 			if task.ParentTaskID == "" {
-				return "", fmt.Errorf("destroy task must specify ParentTaskID to reference the apply task")
+				return "", fmt.Errorf("%w: destroy task must specify ParentTaskID to reference the apply task", ErrNonRetryable)
 			}
 			var parent *db.TfTask
 			parent, err = l.getValidatedParent(ctx, task)
@@ -261,19 +297,25 @@ func (l *Launcher) prepareTaskWorkspace(ctx context.Context, task *db.TfTask) (s
 				return "", err
 			}
 			if parent.TaskType != db.TaskTypeApply && parent.TaskType != db.TaskTypeDestroy {
-				return "", fmt.Errorf("destroy parent task must be APPLY or DESTROY, got %s", parent.TaskType)
+				return "", fmt.Errorf("%w: destroy parent task must be APPLY or DESTROY, got %s", ErrNonRetryable, parent.TaskType)
 			}
-			workDir, err = l.restoreParentWorkspace(ctx, task)
+			// Destroying from a still-running/queued parent would race the
+			// parent's own execution; a failed parent is allowed because its
+			// partially-created resources are exactly what destroy must clean up.
+			if parent.Status != db.StatusSuccess && parent.Status != db.StatusFailed {
+				return "", fmt.Errorf("%w: destroy parent task %s has not finished (status: %s)", ErrNonRetryable, parent.ID, parent.Status)
+			}
+			workDir, err = l.restoreParentWorkspace(ctx, task, workspaceID)
 			if err == nil {
 				var states map[string][]byte
 				states, err = stateFilesInDir(workDir)
 				if err == nil && len(primaryStateFiles(states)) == 0 {
-					err = fmt.Errorf("parent task %s has no Terraform state artifact", parent.ID)
+					err = fmt.Errorf("%w: parent task %s has no Terraform state artifact", ErrNonRetryable, parent.ID)
 				}
 			}
 
 		default:
-			return "", fmt.Errorf("unsupported task type: %s", task.TaskType)
+			return "", fmt.Errorf("%w: unsupported task type: %s", ErrNonRetryable, task.TaskType)
 		}
 	}
 	if err != nil {
@@ -286,8 +328,8 @@ func (l *Launcher) prepareTaskWorkspace(ctx context.Context, task *db.TfTask) (s
 	return workDir, nil
 }
 
-func (l *Launcher) prepareTemplateWorkspace(task *db.TfTask) (string, error) {
-	workDir, err := l.workspaceManager.PrepareWorkspace(task.ID, task.TemplateDir)
+func (l *Launcher) prepareTemplateWorkspace(task *db.TfTask, workspaceID string) (string, error) {
+	workDir, err := l.workspaceManager.PrepareWorkspace(workspaceID, task.TemplateDir)
 	if err != nil {
 		return "", fmt.Errorf("failed to prepare workspace: %w", err)
 	}
@@ -302,17 +344,20 @@ func (l *Launcher) prepareTemplateWorkspace(task *db.TfTask) (string, error) {
 func (l *Launcher) getValidatedParent(ctx context.Context, task *db.TfTask) (*db.TfTask, error) {
 	parent, err := l.repo.GetTask(ctx, task.ParentTaskID)
 	if err != nil {
-		return nil, fmt.Errorf("parent task %s not found: %w", task.ParentTaskID, err)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w: parent task %s not found: %w", ErrNonRetryable, task.ParentTaskID, err)
+		}
+		return nil, fmt.Errorf("failed to load parent task %s: %w", task.ParentTaskID, err)
 	}
 	if parent.CloudAccountID != task.CloudAccountID {
-		return nil, fmt.Errorf("parent task %s cloud account %s does not match task cloud account %s",
-			parent.ID, parent.CloudAccountID, task.CloudAccountID)
+		return nil, fmt.Errorf("%w: parent task %s cloud account %s does not match task cloud account %s",
+			ErrNonRetryable, parent.ID, parent.CloudAccountID, task.CloudAccountID)
 	}
 	return parent, nil
 }
 
-func (l *Launcher) restoreParentWorkspace(ctx context.Context, task *db.TfTask) (string, error) {
-	workDir, err := l.workspaceManager.PrepareEmptyWorkspace(task.ID)
+func (l *Launcher) restoreParentWorkspace(ctx context.Context, task *db.TfTask, workspaceID string) (string, error) {
+	workDir, err := l.workspaceManager.PrepareEmptyWorkspace(workspaceID)
 	if err != nil {
 		return "", fmt.Errorf("failed to prepare empty workspace: %w", err)
 	}
@@ -356,12 +401,37 @@ func (l *Launcher) restoreStateFiles(workDir string, states map[string][]byte) e
 	return nil
 }
 
+// localStateFiles returns the newest local state found in any previous
+// claim's workspace for this task on this host (workspaces are per-claim, so
+// scan newest-first and take the first directory that has state).
 func (l *Launcher) localStateFiles(taskID string) (map[string][]byte, error) {
-	workDir := l.workspaceManager.GetWorkspacePath(taskID)
-	if workDir == "" {
-		return nil, nil
+	for _, workDir := range l.workspaceManager.FindWorkspacePaths(taskID) {
+		states, err := stateFilesInDir(workDir)
+		if err != nil {
+			return nil, err
+		}
+		if len(states) > 0 {
+			return states, nil
+		}
 	}
-	return stateFilesInDir(workDir)
+	return nil, nil
+}
+
+// removeStateFiles deletes Terraform state files from a workspace. Used for
+// DISCOVERY, whose state is excluded from database artifacts but must not be
+// left on disk after a failed run either.
+func removeStateFiles(workDir string) {
+	states, err := stateFilesInDir(workDir)
+	if err != nil {
+		utils.Warn("Failed to inspect discovery workspace state for cleanup", "error", err, "work_dir", workDir)
+		return
+	}
+	for name := range states {
+		p := filepath.Join(workDir, name)
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			utils.Warn("Failed to remove discovery state file", "error", err, "path", p)
+		}
+	}
 }
 
 func stateFilesInDir(dir string) (map[string][]byte, error) {
@@ -482,10 +552,22 @@ func (l *Launcher) saveArtifacts(ctx context.Context, taskID string, attempt int
 	return l.collector.CollectAndSave(saveCtx, taskID, attempt, claimToken, workDir)
 }
 
-func (l *Launcher) saveDiscoveryArtifacts(ctx context.Context, taskID string, attempt int, claimToken, workDir string) error {
+func (l *Launcher) saveDiscoveryArtifacts(
+	ctx context.Context,
+	taskID string,
+	attempt int,
+	claimToken, workDir string,
+) error {
 	saveCtx, cancel := persistContext(ctx)
 	defer cancel()
-	return l.collector.CollectAndSaveFiltered(saveCtx, taskID, attempt, claimToken, workDir, isDiscoveryExcludedArtifact)
+	return l.collector.CollectAndSaveFiltered(
+		saveCtx,
+		taskID,
+		attempt,
+		claimToken,
+		workDir,
+		isDiscoveryExcludedArtifact,
+	)
 }
 
 func (l *Launcher) collectBestEffortWith(
@@ -509,13 +591,19 @@ func (l *Launcher) collectBestEffort(ctx context.Context, taskID string, attempt
 	l.collectBestEffortWith(ctx, taskID, attempt, claimToken, workDir, l.saveArtifacts)
 }
 
-func (l *Launcher) collectDiscoveryBestEffort(ctx context.Context, taskID string, attempt int, claimToken, workDir string) {
+func (l *Launcher) collectDiscoveryBestEffort(
+	ctx context.Context,
+	taskID string,
+	attempt int,
+	claimToken, workDir string,
+) {
 	l.collectBestEffortWith(ctx, taskID, attempt, claimToken, workDir, l.saveDiscoveryArtifacts)
 }
 
 func providerTypeFromTemplateDir(templateDir string) string {
-	parts := strings.Split(filepath.ToSlash(templateDir), "/")
-	if len(parts) >= 2 && parts[1] != "" {
+	// Clean first so "./execution/aws/ec2" yields "aws", not "execution".
+	parts := strings.Split(path.Clean(filepath.ToSlash(templateDir)), "/")
+	if len(parts) >= 2 && parts[1] != "" && parts[1] != "." {
 		return parts[1]
 	}
 	return "aws"
@@ -551,7 +639,7 @@ func (l *Launcher) configureTerraform(
 
 // executePlan executes a PLAN task
 func (l *Launcher) executePlan(ctx context.Context, task *db.TfTask, attempt int, claimToken string) (retErr error) {
-	workDir, err := l.prepareTaskWorkspace(ctx, task)
+	workDir, err := l.prepareTaskWorkspace(ctx, task, WorkspaceID(task.ID, attempt, claimToken))
 	if err != nil {
 		return err
 	}
@@ -596,7 +684,7 @@ func (l *Launcher) executePlan(ctx context.Context, task *db.TfTask, attempt int
 
 // executeApply executes an APPLY task
 func (l *Launcher) executeApply(ctx context.Context, task *db.TfTask, attempt int, claimToken string) (retErr error) {
-	workDir, err := l.prepareTaskWorkspace(ctx, task)
+	workDir, err := l.prepareTaskWorkspace(ctx, task, WorkspaceID(task.ID, attempt, claimToken))
 	if err != nil {
 		return err
 	}
@@ -652,7 +740,7 @@ func (l *Launcher) executeApply(ctx context.Context, task *db.TfTask, attempt in
 
 // executeDestroy executes a DESTROY task
 func (l *Launcher) executeDestroy(ctx context.Context, task *db.TfTask, attempt int, claimToken string) (retErr error) {
-	workDir, err := l.prepareTaskWorkspace(ctx, task)
+	workDir, err := l.prepareTaskWorkspace(ctx, task, WorkspaceID(task.ID, attempt, claimToken))
 	if err != nil {
 		return err
 	}
@@ -698,14 +786,22 @@ func (l *Launcher) executeDestroy(ctx context.Context, task *db.TfTask, attempt 
 // executeDiscovery executes a DISCOVERY task.
 // Discovery tasks use data sources to query cloud provider resources
 // and output the results as structured data for consumption.
-func (l *Launcher) executeDiscovery(ctx context.Context, task *db.TfTask, attempt int, claimToken string) (retErr error) {
-	workDir, err := l.prepareTaskWorkspace(ctx, task)
+func (l *Launcher) executeDiscovery(
+	ctx context.Context,
+	task *db.TfTask,
+	attempt int,
+	claimToken string,
+) (retErr error) {
+	workDir, err := l.prepareTaskWorkspace(ctx, task, WorkspaceID(task.ID, attempt, claimToken))
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if retErr != nil {
 			l.collectDiscoveryBestEffort(ctx, task.ID, attempt, claimToken, workDir)
+			// Discovery state is excluded from artifacts; do not leave it
+			// (it may embed sensitive outputs) on disk after a failure.
+			removeStateFiles(workDir)
 		}
 	}()
 

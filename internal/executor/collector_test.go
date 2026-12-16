@@ -1,7 +1,10 @@
 package executor
 
 import (
+	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestDetermineFileType(t *testing.T) {
@@ -62,6 +65,35 @@ type testError struct {
 
 func (e *testError) Error() string {
 	return e.msg
+}
+
+func TestCommandErrorPrefersStderrTail(t *testing.T) {
+	stdout := strings.Repeat("s", 10000)
+	stderr := strings.Repeat("e", 100) + "\nError: state lock\n"
+	err := commandError("apply", errors.New("exit status 1"), stdout, stderr)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "state lock") {
+		t.Errorf("stderr tail (with the real failure) missing from error: %q", msg)
+	}
+	if strings.Contains(msg, strings.Repeat("s", 100)) {
+		t.Error("stdout must not be embedded when stderr is present")
+	}
+	if len(msg) > 4096 {
+		t.Errorf("error exceeds error_msg budget: %d bytes", len(msg))
+	}
+
+	// tailString must land on a rune boundary.
+	s := strings.Repeat("a", 100) + "中" + strings.Repeat("b", 50)
+	tail := tailString(s, 51)
+	if !utf8.ValidString(tail) {
+		t.Fatalf("tail is not valid UTF-8: %q", tail)
+	}
+	if !strings.HasSuffix(tail, strings.Repeat("b", 50)) {
+		t.Errorf("tail should end with the kept suffix, got %q", tail)
+	}
 }
 
 func TestIsContextCancelledError(t *testing.T) {

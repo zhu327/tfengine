@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 func TestLoadConfigDefaultsAndEnvToken(t *testing.T) {
@@ -40,6 +42,34 @@ templates:
 	}
 	if cfg.Server.APIToken != "env-token" {
 		t.Errorf("API token = %q, want env-token", cfg.Server.APIToken)
+	}
+}
+
+func TestGetDSNRoundTripsThroughDriverParser(t *testing.T) {
+	c := &DatabaseConfig{
+		Host:     "db.internal",
+		Port:     3307,
+		Name:     "tfengine",
+		User:     "tfengine",
+		Password: "p@ss:w0rd", // '@' and ':' are delimited structurally by the driver parser
+	}
+	dsn := c.GetDSN()
+	parsed, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("ParseDSN(%q) error = %v", dsn, err)
+	}
+	if parsed.User != c.User || parsed.Passwd != c.Password || parsed.DBName != c.Name ||
+		parsed.Addr != "db.internal:3307" {
+		t.Errorf("round-trip mismatch: %+v", parsed)
+	}
+	if parsed.InterpolateParams {
+		t.Error("InterpolateParams must stay disabled so BLOBs are bound, not inlined")
+	}
+	if !parsed.ClientFoundRows {
+		t.Error("ClientFoundRows semantics must be preserved for conditional updates")
+	}
+	if parsed.Params["charset"] != "utf8mb4" {
+		t.Errorf("charset param = %q, want utf8mb4 (dsn=%q)", parsed.Params["charset"], dsn)
 	}
 }
 

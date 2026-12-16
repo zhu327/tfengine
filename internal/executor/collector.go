@@ -23,7 +23,12 @@ func NewArtifactCollector(repo *db.Repository, workspaceManager *WorkspaceManage
 }
 
 // CollectAndSave collects all artifacts from workspace and saves them for the given claim.
-func (c *ArtifactCollector) CollectAndSave(ctx context.Context, taskID string, attempt int, claimToken, workDir string) error {
+func (c *ArtifactCollector) CollectAndSave(
+	ctx context.Context,
+	taskID string,
+	attempt int,
+	claimToken, workDir string,
+) error {
 	return c.collectAndSave(ctx, taskID, attempt, claimToken, workDir, nil)
 }
 

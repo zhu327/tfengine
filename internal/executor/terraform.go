@@ -6,11 +6,42 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
+	"unicode/utf8"
 
 	tfexec "github.com/hashicorp/terraform-exec/tfexec"
 	tfjson "github.com/hashicorp/terraform-json"
 )
+
+// maxTerraformErrorDetail bounds the command output embedded in errors.
+// Full output is returned separately and persisted to the task log; the
+// error (persisted to error_msg, capped at 4096 bytes keeping the head)
+// should carry stderr's tail, where terraform reports the actual failure.
+const maxTerraformErrorDetail = 2048
+
+func tailString(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := len(s) - max
+	for cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut++
+	}
+	return "... (truncated)\n" + s[cut:]
+}
+
+func commandError(action string, err error, stdout, stderr string) error {
+	detail := strings.TrimSpace(stderr)
+	if detail == "" {
+		detail = strings.TrimSpace(stdout)
+	}
+	detail = tailString(detail, maxTerraformErrorDetail)
+	if detail == "" {
+		return fmt.Errorf("terraform %s failed: %w", action, err)
+	}
+	return fmt.Errorf("terraform %s failed: %w\n%s", action, err, detail)
+}
 
 // TerraformExecutor wraps terraform-exec with proper configuration
 type TerraformExecutor struct {
@@ -58,6 +89,17 @@ func (e *TerraformExecutor) Init(ctx context.Context, tf *tfexec.Terraform) (str
 	// Note: GetPlugins option was removed in Terraform 0.15+
 	// Plugin dir alone is sufficient for custom plugin locations
 	if e.pluginDir != "" {
+		info, statErr := os.Stat(e.pluginDir)
+		if statErr != nil {
+			return "", fmt.Errorf(
+				"terraform init failed: plugin directory %q is not accessible: %w",
+				e.pluginDir,
+				statErr,
+			)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("terraform init failed: plugin directory %q is not a directory", e.pluginDir)
+		}
 		initOpts = append(initOpts, tfexec.PluginDir(e.pluginDir))
 	}
 
@@ -68,7 +110,7 @@ func (e *TerraformExecutor) Init(ctx context.Context, tf *tfexec.Terraform) (str
 	output := stdout.String() + stderr.String()
 
 	if err != nil {
-		return output, fmt.Errorf("terraform init failed: %w\n%s", err, output)
+		return output, commandError("init", err, stdout.String(), stderr.String())
 	}
 
 	return output, nil
@@ -88,7 +130,7 @@ func (e *TerraformExecutor) Plan(ctx context.Context, tf *tfexec.Terraform, plan
 	output := stdout.String() + stderr.String()
 
 	if err != nil {
-		return output, fmt.Errorf("terraform plan failed: %w\n%s", err, output)
+		return output, commandError("plan", err, stdout.String(), stderr.String())
 	}
 
 	if hasChanges {
@@ -120,7 +162,7 @@ func (e *TerraformExecutor) Apply(ctx context.Context, tf *tfexec.Terraform, pla
 	output := stdout.String() + stderr.String()
 
 	if err != nil {
-		return output, fmt.Errorf("terraform apply failed: %w\n%s", err, output)
+		return output, commandError("apply", err, stdout.String(), stderr.String())
 	}
 
 	return output, nil
@@ -140,7 +182,7 @@ func (e *TerraformExecutor) Destroy(ctx context.Context, tf *tfexec.Terraform) (
 	output := stdout.String() + stderr.String()
 
 	if err != nil {
-		return output, fmt.Errorf("terraform destroy failed: %w\n%s", err, output)
+		return output, commandError("destroy", err, stdout.String(), stderr.String())
 	}
 
 	return output, nil
@@ -159,7 +201,7 @@ func (e *TerraformExecutor) Refresh(ctx context.Context, tf *tfexec.Terraform) (
 	output := stdout.String() + stderr.String()
 
 	if err != nil {
-		return output, fmt.Errorf("terraform refresh failed: %w\n%s", err, output)
+		return output, commandError("refresh", err, stdout.String(), stderr.String())
 	}
 
 	return output, nil
@@ -178,7 +220,7 @@ func (e *TerraformExecutor) Output(ctx context.Context, tf *tfexec.Terraform) (m
 	logs := stderr.String()
 
 	if err != nil {
-		return nil, logs, fmt.Errorf("terraform output failed: %w\n%s", err, logs)
+		return nil, logs, commandError("output", err, "", logs)
 	}
 
 	// Convert outputs to map; never persist or log sensitive values.
@@ -211,30 +253,25 @@ func (e *TerraformExecutor) ShowPlan(ctx context.Context, tf *tfexec.Terraform, 
 
 	plan, err := tf.ShowPlanFile(ctx, planFile)
 	if err != nil {
-		return nil, fmt.Errorf("terraform show plan failed: %w\n%s", err, stderr.String())
+		return nil, commandError("show plan", err, "", stderr.String())
 	}
 	return plan, nil
 }
 
-// Show runs terraform show to get the plan in human-readable format
+// Show runs terraform show to get the plan in human-readable format.
+// tfexec only exposes a raw (human-readable) variant for plan files, so a
+// plan file is required; for state, use ShowPlan/ShowStateFile JSON APIs.
 func (e *TerraformExecutor) Show(ctx context.Context, tf *tfexec.Terraform, planFile string) (string, error) {
-	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-
-	tf.SetStdout(&stdout)
+	tf.SetStdout(io.Discard)
 	tf.SetStderr(&stderr)
 
-	var err error
-	if planFile != "" {
-		_, err = tf.ShowPlanFile(ctx, planFile)
-	} else {
-		_, err = tf.Show(ctx)
+	if planFile == "" {
+		return "", fmt.Errorf("terraform show failed: plan file is required for human-readable output")
 	}
-
-	output := stdout.String() + stderr.String()
-
+	output, err := tf.ShowPlanFileRaw(ctx, planFile)
 	if err != nil {
-		return output, fmt.Errorf("terraform show failed: %w\n%s", err, output)
+		return output, commandError("show", err, "", stderr.String())
 	}
 
 	return output, nil
@@ -253,7 +290,7 @@ func (e *TerraformExecutor) Validate(ctx context.Context, tf *tfexec.Terraform) 
 	output := stdout.String() + stderr.String()
 
 	if err != nil {
-		return output, fmt.Errorf("terraform validate failed: %w\n%s", err, output)
+		return output, commandError("validate", err, stdout.String(), stderr.String())
 	}
 
 	return output, nil

@@ -16,7 +16,7 @@ asynq:
 
 terraform:
   binary_path: /usr/bin/terraform
-  plugin_dir: /usr/lib/custom-terraform-plugins
+  plugin_dir: ""  # leave empty to download providers from the registry; set only for an offline plugin mirror that actually exists
   workspace_root: /data/tasks
   allow_direct_apply: false  # 默认要求 APPLY 关联成功的 PLAN；true 才允许无父任务直接 apply
 

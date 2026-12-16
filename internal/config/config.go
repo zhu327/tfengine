@@ -2,10 +2,12 @@ package config
 
 import (
 	"fmt"
-	"net/url"
+	"net"
 	"os"
+	"strconv"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"gopkg.in/yaml.v3"
 )
 
@@ -121,19 +123,47 @@ func (c *Config) Validate() error {
 	if c.Templates.StoragePath == "" {
 		return fmt.Errorf("templates.storage_path is required")
 	}
+	if c.Database.Port < 0 || c.Database.Port > 65535 {
+		return fmt.Errorf("database port %d is out of range", c.Database.Port)
+	}
+	for name, weight := range c.Asynq.Queues {
+		if name == "" {
+			return fmt.Errorf("asynq queue name must not be empty")
+		}
+		if weight < 0 {
+			return fmt.Errorf("asynq queue %q has negative weight %d", name, weight)
+		}
+	}
 	return nil
 }
 
-// GetDSN returns the database connection string
+// GetDSN returns the database connection string. It is built with the MySQL
+// driver's own formatter (consistent parameter encoding and IPv6-safe
+// host:port joining) instead of manual string interpolation. Note the
+// driver DSN format itself has no escaping for credentials — its parser
+// delimits user/password structurally — so passwords containing '/' remain
+// unsupported, as before. InterpolateParams stays disabled so large BLOB
+// artifacts are sent as bound parameters instead of being inlined into a
+// single giant SQL statement.
 func (c *DatabaseConfig) GetDSN() string {
-	return fmt.Sprintf("%s:%s@(%s:%d)/%s?charset=%s&parseTime=True&interpolateParams=true&clientFoundRows=true&loc=%s&time_zone=%s&timeout=5s&readTimeout=30s&writeTimeout=30s",
-		c.User,
-		c.Password,
-		c.Host,
-		c.Port,
-		c.Name,
-		"utf8mb4",
-		"UTC",
-		url.QueryEscape("'+00:00'"),
-	)
+	cfg := mysql.NewConfig()
+	cfg.User = c.User
+	cfg.Passwd = c.Password
+	cfg.Net = "tcp"
+	cfg.Addr = net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+	cfg.DBName = c.Name
+	cfg.ParseTime = true
+	cfg.Loc = time.UTC
+	cfg.InterpolateParams = false
+	// Preserve the previous DSN semantics: RowsAffected reports matched rows,
+	// which the conditional-update claim fences rely on.
+	cfg.ClientFoundRows = true
+	cfg.Timeout = 5 * time.Second
+	cfg.ReadTimeout = 30 * time.Second
+	cfg.WriteTimeout = 30 * time.Second
+	cfg.Params = map[string]string{
+		"charset":   "utf8mb4",
+		"time_zone": "'+00:00'",
+	}
+	return cfg.FormatDSN()
 }

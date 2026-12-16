@@ -82,6 +82,52 @@ func TestPrepareWorkspaceResetsStaleFiles(t *testing.T) {
 	}
 }
 
+func TestWorkspaceIDIncludesClaim(t *testing.T) {
+	a := WorkspaceID("task-1", 2, "tok-a")
+	b := WorkspaceID("task-1", 2, "tok-b")
+	c := WorkspaceID("task-1", 3, "tok-a")
+	if a == b || a == c {
+		t.Errorf("workspace IDs must differ per claim/attempt: %q %q %q", a, b, c)
+	}
+}
+
+func TestFindWorkspacePathsAndCleanupPriorAttempts(t *testing.T) {
+	root := t.TempDir()
+	manager := NewWorkspaceManager(root, t.TempDir())
+
+	prior, err := manager.PrepareEmptyWorkspace(WorkspaceID("task-1", 1, "tok-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := manager.PrepareEmptyWorkspace(WorkspaceID("task-1", 2, "tok-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherClaim, err := manager.PrepareEmptyWorkspace(WorkspaceID("task-1", 2, "tok-c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTask, err := manager.PrepareEmptyWorkspace(WorkspaceID("task-2", 1, "tok-x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := manager.FindWorkspacePaths("task-1"); len(got) != 3 {
+		t.Fatalf("FindWorkspacePaths(task-1) = %v, want 3 paths", got)
+	}
+
+	manager.CleanupPriorAttemptWorkspaces("task-1", 2)
+
+	if _, err := os.Stat(prior); !os.IsNotExist(err) {
+		t.Errorf("prior attempt workspace should be removed, stat err = %v", err)
+	}
+	for name, path := range map[string]string{"current": current, "otherClaim": otherClaim, "otherTask": otherTask} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s workspace should remain: %v", name, err)
+		}
+	}
+}
+
 func TestPrepareWorkspaceRejectsIntermediateSymlink(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()

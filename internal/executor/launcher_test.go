@@ -101,7 +101,9 @@ func TestValidateDiscoveryPlan(t *testing.T) {
 }
 
 func TestIsTerraformStateFile(t *testing.T) {
-	stateJSON := []byte(`{"version":4,"terraform_version":"1.6.0","serial":1,"lineage":"abc","outputs":{},"resources":[]}`)
+	stateJSON := []byte(
+		`{"version":4,"terraform_version":"1.6.0","serial":1,"lineage":"abc","outputs":{},"resources":[]}`,
+	)
 	tests := []struct {
 		name     string
 		fileName string
@@ -179,6 +181,7 @@ func TestIsDiscoveryExcludedArtifact(t *testing.T) {
 
 func TestProviderTypeFromTemplateDir(t *testing.T) {
 	tests := map[string]string{
+		"./execution/aws/ec2":      "aws",
 		"execution/aws/ec2":        "aws",
 		"discovery/aliyun/vpc":     "aliyun",
 		"execution/tencent/cvm/v2": "tencent",

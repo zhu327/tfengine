@@ -1,9 +1,12 @@
 package utils
 
 import (
+	"context"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
+	"time"
 )
 
 var Logger *slog.Logger
@@ -53,21 +56,43 @@ func InitLogger(level string, addSource bool, format string) {
 	slog.SetDefault(Logger)
 }
 
+// log emits a record attributed to the caller of the public helper below it,
+// so AddSource reports the real call site instead of this wrapper file.
+// runtime.Callers skip counts: 0=Callers, 1=log, 2=Info/Warn/..., 3=user code.
+func log(level slog.Level, msg string, args ...any) {
+	if Logger == nil {
+		return
+	}
+	ctx := context.Background()
+	if !Logger.Handler().Enabled(ctx, level) {
+		return
+	}
+	var pcs [1]uintptr
+	runtime.Callers(3, pcs[:])
+	record := slog.NewRecord(time.Now(), level, msg, pcs[0])
+	record.Add(args...)
+	if err := Logger.Handler().Handle(ctx, record); err != nil {
+		// The default handlers write to stdout and effectively never fail;
+		// avoid any recursive logging here.
+		_, _ = os.Stderr.WriteString("failed to write log record: " + err.Error() + "\n")
+	}
+}
+
 // 便捷函数
 func Info(msg string, args ...any) {
-	Logger.Info(msg, args...)
+	log(slog.LevelInfo, msg, args...)
 }
 
 func Error(msg string, args ...any) {
-	Logger.Error(msg, args...)
+	log(slog.LevelError, msg, args...)
 }
 
 func Debug(msg string, args ...any) {
-	Logger.Debug(msg, args...)
+	log(slog.LevelDebug, msg, args...)
 }
 
 func Warn(msg string, args ...any) {
-	Logger.Warn(msg, args...)
+	log(slog.LevelWarn, msg, args...)
 }
 
 // 带上下文的便捷函数

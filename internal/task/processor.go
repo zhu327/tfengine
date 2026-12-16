@@ -10,6 +10,7 @@ import (
 	"github.com/zhu327/tfengine/internal/db"
 	"github.com/zhu327/tfengine/internal/executor"
 	"github.com/zhu327/tfengine/pkg/utils"
+	"gorm.io/gorm"
 )
 
 // Processor handles task processing
@@ -38,12 +39,16 @@ func (p *Processor) ProcessTask(ctx context.Context, t *asynq.Task) (retErr erro
 	// Parse payload
 	payload, err := UnmarshalTaskPayload(t.Payload())
 	if err != nil {
-		return fmt.Errorf("failed to unmarshal payload: %w", err)
+		// A malformed payload can never succeed on redelivery.
+		return fmt.Errorf("%w: failed to unmarshal payload: %v", asynq.SkipRetry, err)
 	}
 
 	// Get task from database
 	task, err := p.repo.GetTask(ctx, payload.TaskID)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("%w: task %s not found: %v", asynq.SkipRetry, payload.TaskID, err)
+		}
 		return fmt.Errorf("failed to get task from database: %w", err)
 	}
 

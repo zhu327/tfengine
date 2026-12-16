@@ -308,3 +308,26 @@ func TestCopyDirReadOnlyTemplate(t *testing.T) {
 		t.Errorf("copied directory mode = %o, want owner rwx", info.Mode().Perm())
 	}
 }
+
+func TestCopyFileMakesReadOnlySourceWritable(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "readonly.tf")
+	if err := os.WriteFile(srcFile, []byte("resource {}"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(srcFile, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	dstFile := filepath.Join(tmpDir, "dest.tf")
+	if err := CopyFile(srcFile, dstFile); err != nil {
+		t.Fatalf("CopyFile failed: %v", err)
+	}
+	info, err := os.Stat(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o600 != 0o600 {
+		t.Errorf("copied file mode = %o, want owner rw (workspace files must be writable)", info.Mode().Perm())
+	}
+}
