@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.21-alpine AS builder
+FROM golang:1.24-alpine AS builder
 
 WORKDIR /build
 
@@ -10,19 +10,22 @@ RUN go mod download
 # Copy source code
 COPY . .
 
-# Build the worker binary
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o tfengine ./cmd/worker
+# Build worker and HTTP API binaries
+RUN CGO_ENABLED=0 GOOS=linux go build -o tfengine ./cmd/worker && \
+    CGO_ENABLED=0 GOOS=linux go build -o tfengine-http ./cmd/http
 
 # Runtime stage
 FROM hashicorp/terraform:1.6
 
-# Install dependencies
-RUN apk add --no-cache ca-certificates
+# Install dependencies and normalize Terraform binary path expected by config.yaml
+RUN apk add --no-cache ca-certificates && \
+    if [ ! -e /usr/bin/terraform ] && [ -e /bin/terraform ]; then ln -s /bin/terraform /usr/bin/terraform; fi
 
 WORKDIR /app
 
-# Copy binary from builder
+# Copy binaries from builder
 COPY --from=builder /build/tfengine /app/tfengine
+COPY --from=builder /build/tfengine-http /app/tfengine-http
 
 # Copy config file (can be overridden by volume mount)
 COPY config.yaml /app/config.yaml

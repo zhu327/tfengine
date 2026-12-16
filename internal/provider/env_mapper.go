@@ -3,9 +3,34 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 
 	tfexec "github.com/hashicorp/terraform-exec/tfexec"
 )
+
+// allowedTerraformEnv keeps a minimal, explicit set of process variables for Terraform.
+// It intentionally does not pass through other cloud providers' credentials.
+var allowedTerraformEnv = map[string]struct{}{
+	"PATH":          {},
+	"USER":          {},
+	"TMPDIR":        {},
+	"TMP":           {},
+	"TEMP":          {},
+	"SSL_CERT_FILE": {},
+	"SSL_CERT_DIR":  {},
+	"HTTP_PROXY":    {},
+	"HTTPS_PROXY":   {},
+	"NO_PROXY":      {},
+	"ALL_PROXY":     {},
+	"http_proxy":    {},
+	"https_proxy":   {},
+	"no_proxy":      {},
+	"all_proxy":     {},
+	"LANG":          {},
+	"LC_ALL":        {},
+	"TZ":            {},
+}
 
 // ProviderEnvConfig holds environment variable names for a cloud provider
 type ProviderEnvConfig struct {
@@ -60,61 +85,74 @@ func NewCredentialInjector(provider CredentialProvider) *CredentialInjector {
 	}
 }
 
-// InjectCredentials injects credentials into terraform execution environment
+// InjectCredentials injects credentials into the Terraform execution environment.
+// Provider type comes from the selected cloud account rather than from a client-supplied path.
 func (i *CredentialInjector) InjectCredentials(
 	ctx context.Context,
 	tf *tfexec.Terraform,
 	accountID string,
-	providerType string,
+	homeDir string,
+	fallbackProviderType string,
 ) error {
-	// // FOR TEST
-	// // Get environment variable config for provider type
-	// envConfig, ok := ProviderEnvMap[providerType]
-	// if !ok {
-	// 	return fmt.Errorf("unsupported provider type: %s", providerType)
-	// }
-
-	// // Build environment variables map
-	// envVars := map[string]string{
-	// 	envConfig.AccessKeyEnv: "test",
-	// 	envConfig.SecretKeyEnv: "test",
-	// 	envConfig.RegionEnv:    "us-east-1",
-	// }
-
-	// // Set environment variables in terraform execution
-	// if err := tf.SetEnv(envVars); err != nil {
-	// 	return fmt.Errorf("failed to set environment variables: %w", err)
-	// }
-
-	// return nil
-
-	// Get credentials from provider
 	creds, err := i.provider.GetCredentials(ctx, accountID)
 	if err != nil {
 		return fmt.Errorf("failed to get credentials: %w", err)
 	}
 
-	// Get environment variable config for provider type
-	envConfig, ok := ProviderEnvMap[providerType]
-	if !ok {
-		return fmt.Errorf("unsupported provider type: %s", providerType)
+	envVars, err := buildTerraformEnv(creds, nil, homeDir, fallbackProviderType)
+	if err != nil {
+		return err
 	}
 
-	// Build environment variables map
-	envVars := map[string]string{
-		envConfig.AccessKeyEnv: creds.AccessKey,
-		envConfig.SecretKeyEnv: creds.SecretKey,
-	}
-
-	// Add region if provided
-	if creds.Region != "" {
-		envVars[envConfig.RegionEnv] = creds.Region
-	}
-
-	// Set environment variables in terraform execution
+	// terraform-exec replaces (not merges) the process environment when SetEnv is used.
 	if err := tf.SetEnv(envVars); err != nil {
 		return fmt.Errorf("failed to set environment variables: %w", err)
 	}
 
 	return nil
+}
+
+// buildTerraformEnv constructs the minimal environment for Terraform and adds the selected provider's credentials.
+// HOME is always replaced by an empty task-specific directory to prevent providers from loading
+// shared credentials such as ~/.aws/credentials belonging to another account.
+func buildTerraformEnv(creds *Credentials, environ []string, homeDir, fallbackProviderType string) (map[string]string, error) {
+	if creds == nil {
+		return nil, fmt.Errorf("credentials are required")
+	}
+	if homeDir == "" {
+		return nil, fmt.Errorf("isolated HOME directory is required")
+	}
+	providerType := strings.ToLower(strings.TrimSpace(creds.ProviderType))
+	if providerType == "" {
+		providerType = strings.ToLower(strings.TrimSpace(fallbackProviderType))
+	}
+	if providerType == "" {
+		return nil, fmt.Errorf("provider type is required")
+	}
+	envConfig, ok := ProviderEnvMap[providerType]
+	if !ok {
+		return nil, fmt.Errorf("unsupported provider type: %s", providerType)
+	}
+
+	if environ == nil {
+		environ = os.Environ()
+	}
+	envVars := make(map[string]string)
+	for _, entry := range environ {
+		key, value, found := strings.Cut(entry, "=")
+		if !found {
+			continue
+		}
+		if _, ok := allowedTerraformEnv[key]; ok {
+			envVars[key] = value
+		}
+	}
+
+	envVars["HOME"] = homeDir
+	envVars[envConfig.AccessKeyEnv] = creds.AccessKey
+	envVars[envConfig.SecretKeyEnv] = creds.SecretKey
+	if creds.Region != "" {
+		envVars[envConfig.RegionEnv] = creds.Region
+	}
+	return envVars, nil
 }

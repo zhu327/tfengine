@@ -6,7 +6,9 @@ import (
 
 // TaskPayload represents the payload for a terraform task
 type TaskPayload struct {
-	TaskID string `json:"task_id"`
+	TaskID   string `json:"task_id"`
+	TaskType string `json:"task_type,omitempty"`
+	Attempt  int    `json:"attempt,omitempty"`
 }
 
 // Marshal serializes the payload to JSON

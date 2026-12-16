@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"time"
@@ -40,6 +41,7 @@ func EnqueueTask(
 	queue string,
 	taskType db.TaskType,
 ) (*asynq.TaskInfo, error) {
+	payload.TaskType = string(taskType)
 	// Marshal payload
 	data, err := payload.Marshal()
 	if err != nil {
@@ -49,9 +51,11 @@ func EnqueueTask(
 	// Create task
 	task := asynq.NewTask(TaskTypeName, data)
 
-	// Set task options
+	// Set task options. The task ID includes the attempt so manual retries are not blocked
+	// by retained messages while stale attempts can still be fenced by the database claim.
 	opts := []asynq.Option{
 		asynq.Queue(queue),
+		asynq.TaskID(fmt.Sprintf("%s:%d", payload.TaskID, payload.Attempt)),
 		asynq.MaxRetry(GetMaxRetry(taskType)),
 		asynq.Timeout(30 * time.Minute), // 30 minute timeout per task
 		asynq.Retention(24 * time.Hour), // Keep completed tasks for 24 hours
@@ -65,6 +69,7 @@ func EnqueueTask(
 
 	utils.Info("Enqueued task",
 		"task_id", payload.TaskID,
+		"attempt", payload.Attempt,
 		"queue", queue,
 		"asynq_id", info.ID)
 	return info, nil
@@ -87,10 +92,22 @@ func NewAsynqServer(
 			ErrorHandler: asynq.ErrorHandlerFunc(func(ctx context.Context, task *asynq.Task, err error) {
 				utils.Error("Task failed", "task_type", task.Type(), "error", err)
 			}),
-			Logger: &AsynqLogger{},
+			RetryDelayFunc: retryDelayFunc,
+			Logger:         &AsynqLogger{},
 		},
 	)
 	return srv
+}
+
+func retryDelayFunc(n int, e error, t *asynq.Task) time.Duration {
+	var payload TaskPayload
+	if err := json.Unmarshal(t.Payload(), &payload); err == nil {
+		if delaySeconds := GetRetryDelay(db.TaskType(payload.TaskType)); delaySeconds > 0 {
+			// Asynq calls RetryDelayFunc before incrementing Retried; n == 0 is the first retry.
+			return time.Duration(delaySeconds) * time.Duration(n+1) * time.Second
+		}
+	}
+	return asynq.DefaultRetryDelayFunc(n, e, t)
 }
 
 // AsynqLogger implements asynq.Logger interface

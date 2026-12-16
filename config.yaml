@@ -18,6 +18,7 @@ terraform:
   binary_path: /usr/bin/terraform
   plugin_dir: /usr/lib/custom-terraform-plugins
   workspace_root: /data/tasks
+  allow_direct_apply: false  # 默认要求 APPLY 关联成功的 PLAN；true 才允许无父任务直接 apply
 
 templates:
   storage_path: ./templates
@@ -26,3 +27,6 @@ logging:
   level: info        # 日志级别：debug, info, warn, error
   add_source: true   # 是否添加源码位置信息
   format: text       # 日志格式：json 或 text
+
+server:
+  api_token: ""      # API Bearer Token；为空则不启用鉴权（生产环境必须设置，可用 TFENGINE_API_TOKEN 覆盖）

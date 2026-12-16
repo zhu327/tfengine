@@ -9,9 +9,10 @@ import (
 
 // Credentials represents cloud provider credentials
 type Credentials struct {
-	AccessKey string
-	SecretKey string
-	Region    string
+	AccessKey    string
+	SecretKey    string
+	Region       string
+	ProviderType string
 }
 
 // CredentialProvider is an interface for retrieving cloud credentials
@@ -38,11 +39,12 @@ func (p *DBCredentialProvider) GetCredentials(ctx context.Context, accountID str
 		return nil, fmt.Errorf("failed to get cloud account: %w", err)
 	}
 
-	// TODO: In production, decrypt the SecretKey here
+	// TODO: decrypt SecretKey through a key-management layer before production use.
 	return &Credentials{
-		AccessKey: account.AccessKey,
-		SecretKey: account.SecretKey,
-		Region:    account.Region,
+		AccessKey:    account.AccessKey,
+		SecretKey:    account.SecretKey,
+		Region:       account.Region,
+		ProviderType: account.ProviderType,
 	}, nil
 }
 

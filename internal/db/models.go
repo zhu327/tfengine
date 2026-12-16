@@ -12,6 +12,7 @@ type TaskStatus string
 
 const (
 	StatusPending   TaskStatus = "pending"
+	StatusQueued    TaskStatus = "queued"
 	StatusRunning   TaskStatus = "running"
 	StatusSuccess   TaskStatus = "success"
 	StatusFailed    TaskStatus = "failed"
@@ -61,9 +62,14 @@ func (j *JSON) Scan(value interface{}) error {
 		return nil
 	}
 
-	bytes, ok := value.([]byte)
-	if !ok {
-		return fmt.Errorf("failed to unmarshal JSON value: %v", value)
+	var bytes []byte
+	switch v := value.(type) {
+	case []byte:
+		bytes = v
+	case string:
+		bytes = []byte(v)
+	default:
+		return fmt.Errorf("failed to unmarshal JSON value: %T", value)
 	}
 
 	return json.Unmarshal(bytes, j)
@@ -78,6 +84,8 @@ type TfTask struct {
 	Variables      JSON       `gorm:"type:json"`
 	CloudAccountID string     `gorm:"index;type:varchar(50)"`
 	Status         TaskStatus `gorm:"index;type:varchar(20)"`
+	Attempt        int        `gorm:"not null;default:0"`
+	ClaimToken     string     `gorm:"type:varchar(36)"`
 	WorkerPod      string     `gorm:"type:varchar(50)"`
 	Commands       JSON       `gorm:"type:json"`
 	Logs           string     `gorm:"type:longtext"`
@@ -95,8 +103,8 @@ func (TfTask) TableName() string {
 // TfTaskFile represents a file artifact from a terraform task
 type TfTaskFile struct {
 	ID       uint     `gorm:"primaryKey"`
-	TaskID   string   `gorm:"index;type:varchar(36)"`
-	FileName string   `gorm:"type:varchar(255)"`
+	TaskID   string   `gorm:"uniqueIndex:idx_task_file;type:varchar(36)"`
+	FileName string   `gorm:"uniqueIndex:idx_task_file;type:varchar(255)"`
 	Content  []byte   `gorm:"type:mediumblob"`
 	FileType FileType `gorm:"type:varchar(20)"`
 }

@@ -1,16 +1,21 @@
-.PHONY: build test clean run docker-build docker-push deploy
+.PHONY: build build-http test clean run docker-build docker-push deploy local-up local-down local-logs help
 
 # Variables
 BINARY_NAME=tfengine
 DOCKER_IMAGE=zhu327/tfengine
 VERSION?=latest
-GO_FILES=$(shell find . -name '*.go' -type f)
 
-# Build the binary
+# Build the worker binary
 build:
 	@echo "Building $(BINARY_NAME)..."
 	go build -o $(BINARY_NAME) ./cmd/worker
 	@echo "Build complete: $(BINARY_NAME)"
+
+# Build the HTTP API binary
+build-http:
+	@echo "Building $(BINARY_NAME)-http..."
+	go build -o $(BINARY_NAME)-http ./cmd/http
+	@echo "Build complete: $(BINARY_NAME)-http"
 
 # Run tests
 test:
@@ -26,9 +31,8 @@ coverage: test
 # Clean build artifacts
 clean:
 	@echo "Cleaning..."
-	rm -f $(BINARY_NAME)
+	rm -f $(BINARY_NAME) $(BINARY_NAME)-http
 	rm -f coverage.out coverage.html
-	rm -rf /data/tasks/*
 	@echo "Clean complete"
 
 nilaway:
@@ -105,7 +109,8 @@ db-init:
 # Help
 help:
 	@echo "TFEngine Makefile Commands:"
-	@echo "  make build              - Build the binary"
+	@echo "  make build              - Build the worker binary"
+	@echo "  make build-http         - Build the HTTP API binary"
 	@echo "  make test               - Run tests"
 	@echo "  make coverage           - Generate coverage report"
 	@echo "  make clean              - Clean build artifacts"

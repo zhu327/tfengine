@@ -14,8 +14,8 @@ func TestDetermineFileType(t *testing.T) {
 		{"terraform.tfplan", "PLAN_BINARY"},
 		{"output.json", "JSON"},
 		{"variables.json", "JSON"},
-		{"main.tf", "TEXT"},
-		{"variables.tf", "TEXT"},
+		{"main.tf", "TERRAFORM"},
+		{"variables.tf", "TERRAFORM"},
 		{"README.md", "TEXT"},
 	}
 

@@ -23,18 +23,40 @@ func NewWorkspaceManager(workspaceRoot, templatesRoot string) *WorkspaceManager 
 	}
 }
 
-// PrepareWorkspace creates a workspace directory for a task and copies templates
+// PrepareWorkspace creates a clean workspace directory for a task attempt and copies templates.
 func (w *WorkspaceManager) PrepareWorkspace(taskID string, templateDir string) (string, error) {
-	// Create workspace directory
-	workDir := filepath.Join(w.workspaceRoot, taskID)
+	// Create a clean workspace directory for this attempt.
+	workDir, err := utils.SafeJoin(w.workspaceRoot, taskID)
+	if err != nil {
+		return "", fmt.Errorf("invalid task workspace path: %w", err)
+	}
+	if err := utils.RemoveDir(workDir); err != nil {
+		return "", fmt.Errorf("failed to reset workspace directory: %w", err)
+	}
 	if err := utils.EnsureDir(workDir); err != nil {
 		return "", fmt.Errorf("failed to create workspace directory: %w", err)
 	}
 
-	// Copy templates to workspace
-	srcDir := filepath.Join(w.templatesRoot, templateDir)
-	if _, err := os.Stat(srcDir); os.IsNotExist(err) {
-		return "", fmt.Errorf("template directory does not exist: %s", srcDir)
+	// Copy templates to workspace; templateDir is client supplied, so confine it to templates root.
+	srcDir, err := utils.SafeJoin(w.templatesRoot, templateDir)
+	if err != nil {
+		return "", fmt.Errorf("invalid template directory: %w", err)
+	}
+	if err := utils.EnsureNoSymlinks(w.templatesRoot, srcDir); err != nil {
+		return "", fmt.Errorf("unsafe template path: %w", err)
+	}
+	info, err := os.Lstat(srcDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("template directory does not exist: %s", srcDir)
+		}
+		return "", fmt.Errorf("failed to stat template directory: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("template directory must not be a symlink: %s", srcDir)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("template path is not a directory: %s", srcDir)
 	}
 
 	if err := utils.CopyDir(srcDir, workDir); err != nil {
@@ -44,10 +66,16 @@ func (w *WorkspaceManager) PrepareWorkspace(taskID string, templateDir string) (
 	return workDir, nil
 }
 
-// PrepareEmptyWorkspace creates an empty workspace directory for a task
-// This is used when restoring files from a parent task
+// PrepareEmptyWorkspace creates a clean empty workspace directory for a task attempt.
+// This is used when restoring files from a parent task or from saved attempt artifacts.
 func (w *WorkspaceManager) PrepareEmptyWorkspace(taskID string) (string, error) {
-	workDir := filepath.Join(w.workspaceRoot, taskID)
+	workDir, err := utils.SafeJoin(w.workspaceRoot, taskID)
+	if err != nil {
+		return "", fmt.Errorf("invalid task workspace path: %w", err)
+	}
+	if err := utils.RemoveDir(workDir); err != nil {
+		return "", fmt.Errorf("failed to reset workspace directory: %w", err)
+	}
 	if err := utils.EnsureDir(workDir); err != nil {
 		return "", fmt.Errorf("failed to create workspace directory: %w", err)
 	}
@@ -66,7 +94,7 @@ func (w *WorkspaceManager) WriteVarsFile(workDir string, variables map[string]in
 		return fmt.Errorf("failed to marshal variables: %w", err)
 	}
 
-	if err := os.WriteFile(varsFile, data, 0o644); err != nil {
+	if err := os.WriteFile(varsFile, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write tfvars file: %w", err)
 	}
 
@@ -92,7 +120,10 @@ func (w *WorkspaceManager) CollectFiles(workDir string) (map[string][]byte, erro
 
 // CleanupWorkspace removes the workspace directory
 func (w *WorkspaceManager) CleanupWorkspace(taskID string) error {
-	workDir := filepath.Join(w.workspaceRoot, taskID)
+	workDir, err := utils.SafeJoin(w.workspaceRoot, taskID)
+	if err != nil {
+		return fmt.Errorf("invalid task workspace path: %w", err)
+	}
 	if err := utils.RemoveDir(workDir); err != nil {
 		return fmt.Errorf("failed to cleanup workspace: %w", err)
 	}
@@ -101,38 +132,40 @@ func (w *WorkspaceManager) CleanupWorkspace(taskID string) error {
 
 // GetWorkspacePath returns the full path to a task's workspace
 func (w *WorkspaceManager) GetWorkspacePath(taskID string) string {
-	return filepath.Join(w.workspaceRoot, taskID)
+	workDir, err := utils.SafeJoin(w.workspaceRoot, taskID)
+	if err != nil {
+		return ""
+	}
+	return workDir
 }
 
 // RestoreStateFile restores a state file to the workspace from a previous task
 func (w *WorkspaceManager) RestoreStateFile(workDir string, stateContent []byte) error {
-	stateFile := filepath.Join(workDir, "terraform.tfstate")
-	if err := os.WriteFile(stateFile, stateContent, 0o644); err != nil {
-		return fmt.Errorf("failed to restore state file: %w", err)
-	}
-	return nil
+	return w.RestoreFile(workDir, "terraform.tfstate", stateContent)
 }
 
 // RestorePlanFile restores a plan file to the workspace
 func (w *WorkspaceManager) RestorePlanFile(workDir string, planContent []byte) error {
-	planFile := filepath.Join(workDir, "tf.plan")
-	if err := os.WriteFile(planFile, planContent, 0o644); err != nil {
-		return fmt.Errorf("failed to restore plan file: %w", err)
-	}
-	return nil
+	return w.RestoreFile(workDir, "tf.plan", planContent)
 }
 
-// RestoreFile restores a file to the workspace
-// This is a generic method used by the collector to restore all files from a parent task
+// RestoreFile restores a file to the workspace.
+// This is a generic method used by the collector to restore all files from a parent task.
 func (w *WorkspaceManager) RestoreFile(workDir string, fileName string, content []byte) error {
-	filePath := filepath.Join(workDir, fileName)
+	filePath, err := utils.SafeJoin(workDir, fileName)
+	if err != nil {
+		return fmt.Errorf("invalid artifact file name %q: %w", fileName, err)
+	}
+	if err := utils.EnsureNoSymlinks(workDir, filePath); err != nil {
+		return fmt.Errorf("unsafe artifact path %q: %w", fileName, err)
+	}
 
 	// Ensure parent directory exists
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o750); err != nil {
 		return fmt.Errorf("failed to create directory for file %s: %w", fileName, err)
 	}
 
-	if err := os.WriteFile(filePath, content, 0o644); err != nil {
+	if err := os.WriteFile(filePath, content, 0o600); err != nil {
 		return fmt.Errorf("failed to restore file %s: %w", fileName, err)
 	}
 	return nil

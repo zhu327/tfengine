@@ -1,18 +1,20 @@
 # TFEngine
 
-[![Go Version](https://img.shields.io/badge/Go-1.21+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-TFEngine is a production-ready Terraform automation platform that executes infrastructure operations across multiple cloud providers through an asynchronous task queue system.
+TFEngine is a Terraform automation service that executes infrastructure operations across multiple cloud providers through an asynchronous task queue system.
 
 ## Features
 
-- **Multi-Cloud Support** - Alibaba Cloud, AWS, Tencent Cloud, Huawei Cloud, Kingsoft Cloud, Volcano Engine
-- **Async Task Processing** - Powered by [Asynq](https://github.com/hibiken/asynq) for reliable task distribution
-- **Plan/Apply Separation** - Safe infrastructure changes with approval workflows
-- **State Management** - Automatic state file persistence and recovery
-- **Graceful Operations** - Support for graceful shutdown and task cancellation
-- **Resource Discovery** - Query cloud resources and sync to CMDB
+- **Multi-Cloud Credentials** - Environment mapping for Alibaba Cloud, AWS, Tencent Cloud, Huawei Cloud, Kingsoft Cloud, and Volcano Engine
+- **Async Task Processing** - Powered by [Asynq](https://github.com/hibiken/asynq) for task distribution and retries
+- **Plan/Apply Separation** - APPLY can be bound to a successful PLAN; direct apply is disabled by default
+- **Artifact Persistence** - Saves plan, state, outputs, and logs to the database for recovery and inspection
+- **Graceful Shutdown** - Waits for active workers during process shutdown (task cancellation is not currently exposed via API)
+- **Resource Discovery** - Runs data-source-only templates and returns structured outputs
+
+> Note: this project uses local Terraform state restored from task artifacts. It does not yet provide a remote state backend or cross-task state locking; avoid concurrent operations on the same infrastructure and prefer important-resource workflows after adding a shared state backend.
 
 ## Architecture
 
@@ -62,15 +64,15 @@ TFEngine is a production-ready Terraform automation platform that executes infra
 | Type | Description |
 |------|-------------|
 | `PLAN` | Execute `terraform plan` and save plan file for review |
-| `APPLY` | Apply approved plan file or direct apply |
-| `DESTROY` | Destroy resources with state restoration support |
-| `DISCOVERY` | Query cloud resource metadata for CMDB sync |
+| `APPLY` | Apply an approved plan file (direct apply only when explicitly enabled) |
+| `DESTROY` | Destroy resources with state restoration from parent task |
+| `DISCOVERY` | Query cloud resource metadata using data sources only |
 
 ## Quick Start
 
 ### Prerequisites
 
-- Go 1.21+
+- Go 1.24+
 - Redis
 - MySQL
 - Terraform 1.6+
@@ -82,11 +84,15 @@ TFEngine is a production-ready Terraform automation platform that executes infra
 git clone https://github.com/zhu327/tfengine.git
 cd tfengine
 
-# Build the worker
+# Build the worker and HTTP API
 make build
+make build-http
 
 # Run the worker
 ./tfengine -config config.yaml
+
+# Run the HTTP API (in another terminal)
+./tfengine-http -config config.yaml -port 8080
 ```
 
 ### Using Docker
@@ -130,6 +136,7 @@ terraform:
   binary_path: /usr/bin/terraform
   plugin_dir: /usr/lib/custom-terraform-plugins
   workspace_root: /data/tasks
+  allow_direct_apply: false
 
 templates:
   storage_path: ./templates
@@ -138,17 +145,21 @@ logging:
   level: info
   add_source: true
   format: text  # json or text
+
+server:
+  api_token: ""  # set a strong token or provide TFENGINE_API_TOKEN; leave empty only in trusted local networks
 ```
 
 ## API Reference
 
-TFEngine provides a RESTful API for task management.
+TFEngine provides a RESTful API for task management. When `server.api_token` or `TFENGINE_API_TOKEN` is configured, every endpoint except `/health` requires `Authorization: Bearer <token>` or `X-API-Key: <token>`.
 
 ### Create Task
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/tasks \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TFENGINE_API_TOKEN" \
   -d '{
     "task_type": "PLAN",
     "template_dir": "execution/aws/ec2",
@@ -165,6 +176,7 @@ curl -X POST http://localhost:8080/api/v1/tasks \
 ```bash
 curl -X POST http://localhost:8080/api/v1/tasks/{task_id}/execute \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TFENGINE_API_TOKEN" \
   -d '{
     "queue": "default"
   }'
@@ -173,19 +185,22 @@ curl -X POST http://localhost:8080/api/v1/tasks/{task_id}/execute \
 ### Get Task Status
 
 ```bash
-curl http://localhost:8080/api/v1/tasks/{task_id}
+curl http://localhost:8080/api/v1/tasks/{task_id} \
+  -H "Authorization: Bearer $TFENGINE_API_TOKEN"
 ```
 
 ### List Task Files
 
 ```bash
-curl http://localhost:8080/api/v1/tasks/{task_id}/files
+curl http://localhost:8080/api/v1/tasks/{task_id}/files \
+  -H "Authorization: Bearer $TFENGINE_API_TOKEN"
 ```
 
 ### Download Artifact
 
 ```bash
-curl http://localhost:8080/api/v1/tasks/{task_id}/files/{file_name}/download
+curl -OJ http://localhost:8080/api/v1/tasks/{task_id}/files/{file_name}/download \
+  -H "Authorization: Bearer $TFENGINE_API_TOKEN"
 ```
 
 ## Development

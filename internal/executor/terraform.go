@@ -3,11 +3,13 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 
 	tfexec "github.com/hashicorp/terraform-exec/tfexec"
+	tfjson "github.com/hashicorp/terraform-json"
 )
 
 // TerraformExecutor wraps terraform-exec with proper configuration
@@ -163,25 +165,34 @@ func (e *TerraformExecutor) Refresh(ctx context.Context, tf *tfexec.Terraform) (
 	return output, nil
 }
 
-// Output runs terraform output and returns the output as JSON string
+// Output runs terraform output and returns the output map and stderr logs.
+// Sensitive values are redacted and stdout JSON is discarded so it never enters task logs.
 func (e *TerraformExecutor) Output(ctx context.Context, tf *tfexec.Terraform) (map[string]interface{}, string, error) {
-	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	tf.SetStdout(&stdout)
+	tf.SetStdout(io.Discard)
 	tf.SetStderr(&stderr)
 
 	outputs, err := tf.Output(ctx)
 
-	logs := stdout.String() + stderr.String()
+	logs := stderr.String()
 
 	if err != nil {
 		return nil, logs, fmt.Errorf("terraform output failed: %w\n%s", err, logs)
 	}
 
-	// Convert outputs to map
+	// Convert outputs to map; never persist or log sensitive values.
 	result := make(map[string]interface{})
 	for name, output := range outputs {
+		if output.Sensitive {
+			result[name] = map[string]interface{}{
+				"value":     nil,
+				"type":      output.Type,
+				"sensitive": true,
+				"redacted":  true,
+			}
+			continue
+		}
 		result[name] = map[string]interface{}{
 			"value":     output.Value,
 			"type":      output.Type,
@@ -190,6 +201,19 @@ func (e *TerraformExecutor) Output(ctx context.Context, tf *tfexec.Terraform) (m
 	}
 
 	return result, logs, nil
+}
+
+// ShowPlan reads a saved plan as structured Terraform JSON.
+func (e *TerraformExecutor) ShowPlan(ctx context.Context, tf *tfexec.Terraform, planFile string) (*tfjson.Plan, error) {
+	var stderr bytes.Buffer
+	tf.SetStdout(io.Discard)
+	tf.SetStderr(&stderr)
+
+	plan, err := tf.ShowPlanFile(ctx, planFile)
+	if err != nil {
+		return nil, fmt.Errorf("terraform show plan failed: %w\n%s", err, stderr.String())
+	}
+	return plan, nil
 }
 
 // Show runs terraform show to get the plan in human-readable format
@@ -277,5 +301,5 @@ func IsContextCancelledError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return err == context.Canceled || err == context.DeadlineExceeded
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }

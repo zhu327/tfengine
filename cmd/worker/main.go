@@ -2,8 +2,8 @@ package main
 
 import (
 	"flag"
-	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 
@@ -58,9 +58,18 @@ func main() {
 		cfg.Templates.StoragePath,
 	)
 
-	// Ensure workspace root exists
-	if err := os.MkdirAll(cfg.Terraform.WorkspaceRoot, 0o755); err != nil {
+	// Ensure workspace root exists and Terraform binary is available.
+	if err := os.MkdirAll(cfg.Terraform.WorkspaceRoot, 0o750); err != nil {
 		utils.Error("Failed to create workspace root", "error", err, "path", cfg.Terraform.WorkspaceRoot)
+		os.Exit(1)
+	}
+	resolvedBinary, err := exec.LookPath(cfg.Terraform.BinaryPath)
+	if err != nil {
+		utils.Error("Terraform binary not found or not executable", "error", err, "path", cfg.Terraform.BinaryPath)
+		os.Exit(1)
+	}
+	if info, err := os.Stat(resolvedBinary); err != nil || info.IsDir() {
+		utils.Error("Terraform binary path is not a valid executable", "error", err, "path", resolvedBinary)
 		os.Exit(1)
 	}
 
@@ -80,6 +89,7 @@ func main() {
 		credInjector,
 		collector,
 		repo,
+		cfg.Terraform.AllowDirectApply,
 	)
 
 	// Initialize task processor and handler
@@ -99,36 +109,25 @@ func main() {
 	mux := asynq.NewServeMux()
 	mux.HandleFunc(task.TaskTypeName, handler.HandleTask)
 
+	// Start the server. Start is non-blocking; this process is the single owner of signal handling
+	// and graceful shutdown (using Run would install a second signal handler and race with Shutdown).
+	utils.Info("Starting Asynq server",
+		"concurrency", cfg.Asynq.Concurrency,
+		"queues", cfg.Asynq.Queues)
+	if err := srv.Start(mux); err != nil {
+		utils.Error("Failed to start Asynq server", "error", err)
+		os.Exit(1)
+	}
+
 	// Handle shutdown signals
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
 
-	// Start server in a goroutine
-	errChan := make(chan error, 1)
-	go func() {
-		utils.Info("Starting Asynq server",
-			"concurrency", cfg.Asynq.Concurrency,
-			"queues", cfg.Asynq.Queues)
-		if err := srv.Run(mux); err != nil {
-			errChan <- fmt.Errorf("asynq server error: %w", err)
-		}
-	}()
+	sig := <-sigChan
+	utils.Info("Received signal, initiating graceful shutdown",
+		"signal", sig,
+		"shutdown_timeout", cfg.Asynq.ShutdownTimeout)
 
-	// Wait for shutdown signal or error
-	select {
-	case sig := <-sigChan:
-		utils.Info("Received signal, initiating graceful shutdown",
-			"signal", sig,
-			"shutdown_timeout", cfg.Asynq.ShutdownTimeout)
-
-		// Shutdown the server gracefully
-		srv.Shutdown()
-
-		utils.Info("Graceful shutdown completed")
-
-	case err := <-errChan:
-		utils.Error("Server error", "error", err)
-		srv.Shutdown()
-		os.Exit(1)
-	}
+	srv.Shutdown()
+	utils.Info("Graceful shutdown completed")
 }

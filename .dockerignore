@@ -1,0 +1,16 @@
+# Git
+.git/
+.gitignore
+
+# Build outputs
+tfengine
+tfengine-http
+coverage.out
+coverage.html
+config.local.yaml
+.env
+
+# Local tooling / docs
+.idea/
+.vscode/
+*.swp

@@ -36,9 +36,9 @@ func TestGetMaxRetry(t *testing.T) {
 	}{
 		{db.TaskTypePlan, 3},
 		{db.TaskTypeApply, 3},
-		{db.TaskTypeDestroy, 2},
+		{db.TaskTypeDestroy, 3},
 		{db.TaskTypeDiscovery, 3},
-		{"UNKNOWN", 1},
+		{"UNKNOWN", 0},
 	}
 
 	for _, tt := range tests {

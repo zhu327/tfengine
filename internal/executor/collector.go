@@ -22,8 +22,31 @@ func NewArtifactCollector(repo *db.Repository, workspaceManager *WorkspaceManage
 	}
 }
 
-// CollectAndSave collects all artifacts from workspace and saves to database
-func (c *ArtifactCollector) CollectAndSave(ctx context.Context, taskID string, workDir string) error {
+// CollectAndSave collects all artifacts from workspace and saves them for the given claim.
+func (c *ArtifactCollector) CollectAndSave(ctx context.Context, taskID string, attempt int, claimToken, workDir string) error {
+	return c.collectAndSave(ctx, taskID, attempt, claimToken, workDir, nil)
+}
+
+// CollectAndSaveFiltered collects artifacts while excluding names matched by exclude.
+func (c *ArtifactCollector) CollectAndSaveFiltered(
+	ctx context.Context,
+	taskID string,
+	attempt int,
+	claimToken string,
+	workDir string,
+	exclude func(fileName string, content []byte) bool,
+) error {
+	return c.collectAndSave(ctx, taskID, attempt, claimToken, workDir, exclude)
+}
+
+func (c *ArtifactCollector) collectAndSave(
+	ctx context.Context,
+	taskID string,
+	attempt int,
+	claimToken string,
+	workDir string,
+	exclude func(fileName string, content []byte) bool,
+) error {
 	// Collect files from workspace
 	files, err := c.workspaceManager.CollectFiles(workDir)
 	if err != nil {
@@ -33,6 +56,9 @@ func (c *ArtifactCollector) CollectAndSave(ctx context.Context, taskID string, w
 	// Convert to TfTaskFile records
 	taskFiles := make([]*db.TfTaskFile, 0, len(files))
 	for fileName, content := range files {
+		if exclude != nil && exclude(fileName, content) {
+			continue
+		}
 		fileType := determineFileType(fileName)
 		taskFiles = append(taskFiles, &db.TfTaskFile{
 			TaskID:   taskID,
@@ -43,7 +69,7 @@ func (c *ArtifactCollector) CollectAndSave(ctx context.Context, taskID string, w
 	}
 
 	// Save to database
-	if err := c.repo.SaveTaskFiles(ctx, taskFiles); err != nil {
+	if err := c.repo.SaveTaskFiles(ctx, taskID, attempt, claimToken, taskFiles); err != nil {
 		return fmt.Errorf("failed to save task files: %w", err)
 	}
 

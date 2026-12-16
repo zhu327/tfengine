@@ -1,0 +1,15 @@
+# Build artifacts
+/tfengine
+/tfengine-http
+coverage.out
+coverage.html
+
+# Local configuration (contains credentials)
+config.local.yaml
+.env
+
+# IDE / OS files
+.idea/
+.vscode/
+.DS_Store
+*.swp
